@@ -1,0 +1,28 @@
+[package]
+name = "islandrs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "islandrs"
+path = "src/main.rs"
+
+[dependencies]
+islandrs-core.workspace = true
+islandrs-platform-win.workspace = true
+islandrs-render.workspace = true
+islandrs-media.workspace = true
+islandrs-clipboard.workspace = true
+islandrs-fileshelf.workspace = true
+islandrs-controls.workspace = true
+islandrs-timers.workspace = true
+islandrs-widgets.workspace = true
+islandrs-gamestrip.workspace = true
+toml.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
