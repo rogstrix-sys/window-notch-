@@ -140,14 +140,14 @@ pub fn compute_hit_pill_screen_px(
 }
 
 #[inline]
-fn hit_pill_contains_screen_px(x_px: i32, y_px: i32) -> bool {
-    let left = f32::from_bits(HIT_PILL[0].load(Ordering::Relaxed));
-    let top = f32::from_bits(HIT_PILL[1].load(Ordering::Relaxed));
-    let right = f32::from_bits(HIT_PILL[2].load(Ordering::Relaxed));
-    let bottom = f32::from_bits(HIT_PILL[3].load(Ordering::Relaxed));
-    let radius = f32::from_bits(HIT_PILL[4].load(Ordering::Relaxed));
-    let notch = HIT_PILL[5].load(Ordering::Relaxed) != 0;
-    let ear = f32::from_bits(HIT_PILL[6].load(Ordering::Relaxed));
+pub fn hit_pill_contains_packed(x_px: i32, y_px: i32, pill: &[u32; 7]) -> bool {
+    let left = f32::from_bits(pill[0]);
+    let top = f32::from_bits(pill[1]);
+    let right = f32::from_bits(pill[2]);
+    let bottom = f32::from_bits(pill[3]);
+    let radius = f32::from_bits(pill[4]);
+    let notch = pill[5] != 0;
+    let ear = f32::from_bits(pill[6]);
     pill_hit_test_px(
         x_px as f32 + 0.5,
         y_px as f32 + 0.5,
@@ -159,6 +159,204 @@ fn hit_pill_contains_screen_px(x_px: i32, y_px: i32) -> bool {
         notch,
         ear,
     )
+}
+
+#[inline]
+fn hit_pill_contains_screen_px(x_px: i32, y_px: i32) -> bool {
+    let pill = [
+        HIT_PILL[0].load(Ordering::Relaxed),
+        HIT_PILL[1].load(Ordering::Relaxed),
+        HIT_PILL[2].load(Ordering::Relaxed),
+        HIT_PILL[3].load(Ordering::Relaxed),
+        HIT_PILL[4].load(Ordering::Relaxed),
+        HIT_PILL[5].load(Ordering::Relaxed),
+        HIT_PILL[6].load(Ordering::Relaxed),
+    ];
+    hit_pill_contains_packed(x_px, y_px, &pill)
+}
+
+/// Pure, zero-Win32 result of evaluating one `(x_px, y_px)` sample through the `WH_MOUSE_LL`
+/// top-strip prefilter and `HIT_PILL` geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseHookSampleResult {
+    pub short_circuited_lower: bool,
+    pub hit_pill_math_evaluated: bool,
+    pub raw_inside: bool,
+    pub wake_posted: bool,
+}
+
+/// Evaluates one raw screen-pixel cursor sample using the exact `WH_MOUSE_LL` fast path.
+#[inline]
+pub fn eval_mouse_hook_sample(
+    x_px: i32,
+    y_px: i32,
+    top_limit_px: i32,
+    pill_packed: &[u32; 7],
+    prev_raw_inside: bool,
+) -> MouseHookSampleResult {
+    if y_px > top_limit_px {
+        return MouseHookSampleResult {
+            short_circuited_lower: true,
+            hit_pill_math_evaluated: false,
+            raw_inside: false,
+            wake_posted: prev_raw_inside,
+        };
+    }
+    let inside = hit_pill_contains_packed(x_px, y_px, pill_packed);
+    MouseHookSampleResult {
+        short_circuited_lower: false,
+        hit_pill_math_evaluated: true,
+        raw_inside: inside,
+        wake_posted: inside != prev_raw_inside,
+    }
+}
+
+/// Headless, zero-window state mirror of `OverlayWindow` input filtering,
+/// `HoverHysteresis` (14ms enter / 16ms exit), cached `passthrough_active`,
+/// and cached monitor DPI/origin for deterministic synthetic verification.
+#[derive(Debug, Clone)]
+pub struct HeadlessInputHarness {
+    pub monitor: MonitorRect,
+    pub host_w_dip: f32,
+    top_strip_bottom_dip: f32,
+    top_strip_limit_px: i32,
+    pill_packed: [u32; 7],
+    raw_inside: bool,
+    hysteresis: HoverHysteresis,
+    passthrough_active: bool,
+    pub passthrough_transitions: u64,
+    pub redundant_passthrough_calls: u64,
+    pub hook_wakeups: u64,
+    pub lower_strip_wakeups: u64,
+    pub lower_strip_math_evals: u64,
+    pub dpi_recomputes: u64,
+}
+
+impl HeadlessInputHarness {
+    pub fn new(monitor: MonitorRect, host_w_dip: f32) -> Self {
+        let top_strip_bottom_dip = IslandLayout::HOST_H;
+        let top_strip_limit_px = compute_top_strip_limit_px(monitor, top_strip_bottom_dip);
+        Self {
+            monitor,
+            host_w_dip,
+            top_strip_bottom_dip,
+            top_strip_limit_px,
+            pill_packed: [0; 7],
+            raw_inside: false,
+            hysteresis: HoverHysteresis::default(),
+            passthrough_active: true,
+            passthrough_transitions: 0,
+            redundant_passthrough_calls: 0,
+            hook_wakeups: 0,
+            lower_strip_wakeups: 0,
+            lower_strip_math_evals: 0,
+            dpi_recomputes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_passthrough(&self) -> bool {
+        self.passthrough_active
+    }
+
+    #[inline]
+    pub fn top_strip_limit_px(&self) -> i32 {
+        self.top_strip_limit_px
+    }
+
+    #[inline]
+    pub fn has_pending_hysteresis(&self) -> bool {
+        self.hysteresis.has_pending()
+    }
+
+    pub fn update_layout(&mut self, is_collapsed_settled: bool, lay: &IslandLayout) {
+        let ear = if lay.notch_mode {
+            notch_ear_radius_dip(lay.expand_t, lay.island_rect.h)
+        } else {
+            0.0
+        };
+        self.pill_packed = compute_hit_pill_screen_px(
+            self.monitor,
+            self.host_w_dip,
+            lay.island_rect,
+            lay.corner_radius,
+            lay.notch_mode,
+            ear,
+        );
+        let bottom_dip = if is_collapsed_settled {
+            lay.island_rect.y + lay.island_rect.h
+        } else {
+            (lay.island_rect.y + lay.island_rect.h).max(322.0)
+        };
+        if (self.top_strip_bottom_dip - bottom_dip).abs() > 0.25 {
+            self.top_strip_bottom_dip = bottom_dip;
+            self.top_strip_limit_px = compute_top_strip_limit_px(self.monitor, bottom_dip);
+        }
+    }
+
+    /// Mirrors `OverlayWindow::set_passthrough`: flips style state ONLY on transition.
+    pub fn set_passthrough(&mut self, passthrough: bool) -> bool {
+        if self.passthrough_active == passthrough {
+            self.redundant_passthrough_calls += 1;
+            return false;
+        }
+        self.passthrough_active = passthrough;
+        self.passthrough_transitions += 1;
+        true
+    }
+
+    /// Mirrors `WM_DPICHANGED` / `WM_DISPLAYCHANGE` monitor cache refresh.
+    pub fn on_dpi_or_display_changed(&mut self, monitor: MonitorRect) {
+        self.monitor = monitor;
+        self.top_strip_limit_px = compute_top_strip_limit_px(monitor, self.top_strip_bottom_dip);
+        self.dpi_recomputes += 1;
+    }
+
+    /// Feeds one synthetic `(x_px, y_px)` cursor sample at `now_ms`.
+    /// Returns `(hook_wake_posted, committed_hover_change)`.
+    pub fn feed_cursor(&mut self, x_px: i32, y_px: i32, now_ms: u64) -> (bool, Option<bool>) {
+        let sample = eval_mouse_hook_sample(
+            x_px,
+            y_px,
+            self.top_strip_limit_px,
+            &self.pill_packed,
+            self.raw_inside,
+        );
+        self.raw_inside = sample.raw_inside;
+        if sample.short_circuited_lower {
+            if sample.hit_pill_math_evaluated {
+                self.lower_strip_math_evals += 1;
+            }
+            if sample.wake_posted {
+                self.lower_strip_wakeups += 1;
+                self.hook_wakeups += 1;
+                return (true, self.hysteresis.update(false, now_ms));
+            }
+            return (false, self.hysteresis.poll(now_ms));
+        }
+        if sample.wake_posted {
+            self.hook_wakeups += 1;
+            return (true, self.hysteresis.update(sample.raw_inside, now_ms));
+        }
+        (false, self.hysteresis.poll(now_ms))
+    }
+
+    #[inline]
+    pub fn poll_hysteresis(&mut self, now_ms: u64) -> Option<bool> {
+        self.hysteresis.poll(now_ms)
+    }
+
+    pub fn evaluate_watchdog(&mut self, is_collapsed_settled: bool, force_strip: bool, cursor_px: (i32, i32)) -> bool {
+        if self.passthrough_active || (!force_strip && (!is_collapsed_settled || self.hysteresis.has_pending())) {
+            return false;
+        }
+        if force_strip || !hit_pill_contains_packed(cursor_px.0, cursor_px.1, &self.pill_packed) {
+            self.raw_inside = false;
+            self.hysteresis.reset(false);
+            return self.set_passthrough(true);
+        }
+        false
+    }
 }
 
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -664,6 +862,24 @@ pub struct OverlayWindow {
 
 impl OverlayWindow {
     pub fn create(monitor_index: usize, host_w_dip: f32, host_h_dip: f32) -> windows::core::Result<Self> {
+        Self::create_inner(monitor_index, host_w_dip, host_h_dip, false)
+    }
+
+    #[cfg(test)]
+    fn create_unshown_for_test(
+        monitor_index: usize,
+        host_w_dip: f32,
+        host_h_dip: f32,
+    ) -> windows::core::Result<Self> {
+        Self::create_inner(monitor_index, host_w_dip, host_h_dip, true)
+    }
+
+    fn create_inner(
+        monitor_index: usize,
+        host_w_dip: f32,
+        host_h_dip: f32,
+        headless_test: bool,
+    ) -> windows::core::Result<Self> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -757,9 +973,15 @@ impl OverlayWindow {
             // Exclude island window itself from DXGI Desktop Duplication / WGC to avoid feedback loops
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
-            let tray_icon = add_tray_icon(hwnd);
+            let tray_icon = if headless_test {
+                None
+            } else {
+                add_tray_icon(hwnd)
+            };
             let wake_event = CreateEventW(None, false, false, None)?;
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if !headless_test {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
 
             let mut win = Self {
                 hwnd,
@@ -1750,7 +1972,7 @@ mod tests {
     #[test]
     fn default_ws_ex_transparent_and_set_passthrough_toggle_exstyle_without_moving_hwnd() {
         let _guard = test_lock();
-        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+        let mut win = OverlayWindow::create_unshown_for_test(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
             .expect("create overlay window");
 
         assert!(win.is_passthrough());
@@ -1792,7 +2014,7 @@ mod tests {
     #[test]
     fn sync_monitor_from_hwnd_matches_monitor_and_dpi_parity() {
         let _guard = test_lock();
-        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+        let mut win = OverlayWindow::create_unshown_for_test(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
             .expect("create overlay window");
         win.sync_monitor_from_hwnd();
 
@@ -1830,7 +2052,7 @@ mod tests {
     #[test]
     fn collapsed_passthrough_watchdog_enforces_click_through_outside_pill_and_force_strip() {
         let _guard = test_lock();
-        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+        let mut win = OverlayWindow::create_unshown_for_test(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
             .expect("create overlay window");
         let pill = RectF::new((IslandLayout::HOST_W - 216.0) * 0.5, 10.0, 216.0, 34.0);
         win.set_hit_pill_dip(pill, 17.0, false, 0.0);
@@ -1867,7 +2089,7 @@ mod tests {
     #[test]
     fn overlay_window_has_null_parent_and_survives_windowposchanging() {
         let _guard = test_lock();
-        let win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+        let win = OverlayWindow::create_unshown_for_test(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
             .expect("create overlay window");
         unsafe {
             let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(win.hwnd());
@@ -1904,7 +2126,9 @@ mod tests {
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
             );
 
+            desktop::set_explicitly_hidden(true);
             desktop::reassert_topmost_no_resize(win.hwnd());
+            desktop::set_explicitly_hidden(false);
             let mut rect_after = RECT::default();
             assert!(GetWindowRect(win.hwnd(), &mut rect_after).is_ok());
             assert_eq!(rect_before, rect_after);
@@ -1927,7 +2151,7 @@ mod tests {
     #[test]
     fn dynamic_top_strip_limit_and_watchdog_pending_hysteresis_guard() {
         let _guard = test_lock();
-        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+        let mut win = OverlayWindow::create_unshown_for_test(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
             .expect("create overlay window");
         assert_ne!(win.mouse_hook_tid, 0);
 
@@ -1966,5 +2190,69 @@ mod tests {
         assert!(!win.ensure_collapsed_passthrough_watchdog(true, false));
         assert!(!win.is_passthrough());
         assert!(win.has_pending_hover_hysteresis());
+    }
+
+    #[test]
+    fn headless_input_harness_enforces_zero_wakeups_in_lower_85_and_cached_transitions() {
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            dpi: 120,
+        };
+        let mut h = HeadlessInputHarness::new(mon, IslandLayout::HOST_W);
+        let collapsed_lay = IslandLayout {
+            host_w: IslandLayout::HOST_W,
+            host_h: IslandLayout::HOST_H,
+            island_rect: RectF::new((IslandLayout::HOST_W - 216.0) * 0.5, 10.0, 216.0, 34.0),
+            corner_radius: 17.0,
+            notch_mode: false,
+            expand_t: 0.0,
+            tab_rects: [RectF::new(0.0, 0.0, 0.0, 0.0); 6],
+            content_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+            stat_card_rects: [RectF::new(0.0, 0.0, 0.0, 0.0); 4],
+        };
+        h.update_layout(true, &collapsed_lay);
+        assert_eq!(h.top_strip_limit_px(), 85);
+
+        // Lower 85% sweep -> 0 wakeups, 0 math evals, 0 passthrough changes
+        for i in 0..200 {
+            let (woke, hover) = h.feed_cursor((i * 9) % 1920, 200 + (i * 4) % 850, i as u64);
+            assert!(!woke);
+            assert_eq!(hover, None);
+        }
+        assert_eq!(h.hook_wakeups, 0);
+        assert_eq!(h.lower_strip_wakeups, 0);
+        assert_eq!(h.lower_strip_math_evals, 0);
+        assert_eq!(h.dpi_recomputes, 0);
+        assert!(!h.set_passthrough(true));
+        assert_eq!(h.passthrough_transitions, 0);
+
+        // Enter pill center -> 14ms enter hysteresis -> 1 transition
+        let (woke_enter, h0) = h.feed_cursor(960, 34, 500);
+        assert!(woke_enter);
+        assert_eq!(h0, None);
+        for t in 501..514 {
+            let (woke, hover) = h.feed_cursor(960, 34, t);
+            assert!(!woke);
+            assert_eq!(hover, None);
+        }
+        let (woke_commit, h_commit) = h.feed_cursor(960, 34, 514);
+        assert!(!woke_commit);
+        assert_eq!(h_commit, Some(true));
+        assert!(h.set_passthrough(false));
+        assert_eq!(h.passthrough_transitions, 1);
+
+        // DPI change updates cached monitor & top strip limit
+        h.on_dpi_or_display_changed(MonitorRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+            dpi: 144,
+        });
+        assert_eq!(h.dpi_recomputes, 1);
+        assert_eq!(h.top_strip_limit_px(), 102);
     }
 }

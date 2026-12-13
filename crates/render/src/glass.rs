@@ -208,7 +208,10 @@ float4 PS_LiquidGlass(VSOut inp) : SV_TARGET {
     float hairline_band = smoothstep(-0.35, 0.12, d) * smoothstep(0.75, 0.22, d) * bezel_blend;
     float hairline_a = hairline_band * 0.28;
 
-    float fill_a = body_cov * optic_params.z;
+    float fill_opacity = (flags.x > 0.5 || tint_color.a > 0.98 || optic_params.z <= 0.001)
+        ? optic_params.z
+        : clamp(tint_color.a, 0.45, 0.72);
+    float fill_a = body_cov * fill_opacity;
     float out_a = saturate(fill_a + shadow_a + hairline_a * (1.0 - body_cov));
     float3 out_rgb = glass_rgb * fill_a * (1.0 - hairline_a);
     return float4(out_rgb, out_a);
@@ -288,7 +291,11 @@ fn adaptive_glass_params(
             let tint_g = (22.0 - 7.0 * t_smooth) / 255.0;
             let tint_b = (28.0 - 7.0 * t_smooth) / 255.0;
             let tint_a = 0.26 + 0.36 * t_smooth;
-            let opacity = 0.95 + 0.02 * t_smooth;
+            let opacity = if has_live_backdrop {
+                0.95 + 0.02 * t_smooth
+            } else {
+                tint_a.clamp(0.45, 0.72)
+            };
             let rim_top = [1.0, 1.0, 1.0, 0.28 - 0.04 * t_smooth];
             let rim_bot = [1.0, 1.0, 1.0, 0.06 + 0.02 * t_smooth];
             let shadow_a = 0.36 + 0.14 * t_smooth;
@@ -298,10 +305,15 @@ fn adaptive_glass_params(
             // Light glass carries dark text: thicken frosted white over dark IDEs, stay translucent over white,
             // and boost outer shadow on bright white so edges stay distinct.
             let tint_a = 0.72 - 0.30 * t_smooth;
+            let opacity = if has_live_backdrop {
+                0.95
+            } else {
+                tint_a.clamp(0.45, 0.72)
+            };
             let shadow_a = 0.22 + 0.12 * t_smooth;
             (
                 [242.0 / 255.0, 246.0 / 255.0, 1.0, tint_a],
-                0.95,
+                opacity,
                 use_bd,
                 [1.0, 1.0, 1.0, 0.65],
                 [1.0, 1.0, 1.0, 0.16],
@@ -313,7 +325,11 @@ fn adaptive_glass_params(
             let tint_g = (38.0 - 12.0 * t_smooth) / 255.0;
             let tint_b = (50.0 - 14.0 * t_smooth) / 255.0;
             let tint_a = 0.68 + 0.18 * t_smooth;
-            let opacity = 0.95 + 0.02 * t_smooth;
+            let opacity = if has_live_backdrop {
+                0.95 + 0.02 * t_smooth
+            } else {
+                tint_a.clamp(0.45, 0.72)
+            };
             let shadow_a = 0.34 + 0.12 * t_smooth;
             (
                 [tint_r, tint_g, tint_b, tint_a],
@@ -798,14 +814,16 @@ impl LiquidGlassPipeline {
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                 self.dupl = None;
-                self.has_live_backdrop = false;
+                self.stale_outer_region = true;
+                self.need_expand_refresh = true;
                 return false;
             }
             Err(_) => return false,
         }
 
-        // Static desktop or cursor-only update: ZERO copy, ZERO blur, ZERO shader dispatches.
-        if frame_info.AccumulatedFrames == 0 {
+        // Static desktop or cursor-only update: ZERO copy, ZERO blur, ZERO shader dispatches
+        // once a live backdrop exists and no expand refresh is pending.
+        if self.has_live_backdrop && !self.need_expand_refresh && frame_info.AccumulatedFrames == 0 {
             unsafe {
                 let _ = dupl.ReleaseFrame();
             }
@@ -1392,7 +1410,7 @@ fn classify_backdrop_dirty(
     dirty_rects: &[RECT],
     move_rects: &[DXGI_OUTDUPL_MOVE_RECT],
 ) -> (bool, bool) {
-    if accumulated_frames == 0 {
+    if has_live_backdrop && !need_expand_refresh && accumulated_frames == 0 {
         return (false, false);
     }
     let mut pill_hit = !has_live_backdrop || need_expand_refresh;
@@ -1492,13 +1510,22 @@ mod tests {
             right: 1120,
             bottom: 60,
         };
-        // AccumulatedFrames == 0 is NEVER dirty, even with intersecting rects or cold start
+        // Cold start or expand refresh MUST capture even when AccumulatedFrames == 0 (static desktop).
         assert_eq!(
-            classify_backdrop_dirty(0, false, false, pill, host, &[pill], &[]),
+            classify_backdrop_dirty(0, false, false, pill, host, &[], &[]),
+            (true, false)
+        );
+        assert_eq!(
+            classify_backdrop_dirty(0, true, true, pill, host, &[], &[]),
+            (true, false)
+        );
+        // Once live backdrop exists and no expand refresh is pending, AccumulatedFrames == 0 freezes cleanly.
+        assert_eq!(
+            classify_backdrop_dirty(0, true, false, pill, host, &[pill], &[]),
             (false, false)
         );
         assert_eq!(
-            classify_backdrop_dirty(0, true, false, pill, host, &[pill], &[]),
+            classify_backdrop_dirty(0, true, false, pill, host, &[], &[]),
             (false, false)
         );
 
@@ -1552,13 +1579,57 @@ mod tests {
 
     #[test]
     fn adaptive_liquid_glass_tint_scales_between_dark_ide_and_white_browser() {
-        let (dark_tint, _, _, _, _, dark_shadow) =
+        let (dark_tint, dark_opacity, dark_bd, _, _, dark_shadow) =
             adaptive_glass_params(ThemeVariant::LiquidGlass, 0.05, true);
-        let (white_tint, _, _, _, _, white_shadow) =
+        let (white_tint, white_opacity, white_bd, _, _, white_shadow) =
             adaptive_glass_params(ThemeVariant::LiquidGlass, 1.0, true);
         assert!((0.24..=0.30).contains(&dark_tint[3]));
         assert!((0.58..=0.66).contains(&white_tint[3]));
+        assert!(dark_opacity >= 0.95 && white_opacity >= 0.95);
+        assert_eq!(dark_bd, 1.0);
+        assert_eq!(white_bd, 1.0);
         assert!(white_shadow > dark_shadow);
+
+        // Before initial capture (flags.x == 0), LiquidGlass/Light/FrostedGraphite stay translucent (0.45..=0.72).
+        for theme in [
+            ThemeVariant::LiquidGlass,
+            ThemeVariant::Light,
+            ThemeVariant::FrostedGraphite,
+        ] {
+            for luma in [0.05, 0.5, 1.0] {
+                let (_, fallback_opacity, use_bd, _, _, _) =
+                    adaptive_glass_params(theme, luma, false);
+                assert_eq!(use_bd, 0.0);
+                assert!(
+                    (0.45..=0.72).contains(&fallback_opacity),
+                    "expected translucent fallback opacity for {theme:?} at luma={luma}, got {fallback_opacity}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classify_backdrop_dirty_captures_initial_static_frame_and_freezes_settled() {
+        let host = RECT {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 380,
+        };
+        let pill = RECT {
+            left: 212,
+            top: 0,
+            right: 428,
+            bottom: 34,
+        };
+        assert_eq!(
+            classify_backdrop_dirty(0, false, false, pill, host, &[], &[]),
+            (true, false)
+        );
+        assert_eq!(
+            classify_backdrop_dirty(0, true, false, pill, host, &[], &[]),
+            (false, false)
+        );
     }
 
     #[test]

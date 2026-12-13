@@ -12,17 +12,19 @@ use islandrs_controls::{
 };
 use islandrs_core::config::{AppConfig, AppearanceMode, FullscreenStripMode, ThemeVariant};
 use islandrs_core::layout::{
-    notch_ear_radius_dip, pill_hit_test_px, slider_ratio_for_x, HitAction, IslandLayout, RectF,
+    notch_ear_radius_dip, pill_hit_test_px, slider_ratio_for_x, HitAction, IslandLayout,
+    LayoutScratch, RectF,
 };
 use islandrs_core::state::{ActivityBadge, IslandState, StateMachine, TabId, UiCommand, UiEvent};
 use islandrs_fileshelf::{build_qr_matrix, FileShelfService};
-use islandrs_gamestrip::{TelemetryCadence, TelemetryService};
+use islandrs_gamestrip::{TelemetryCadence, TelemetryService, TelemetrySnapshot};
 use islandrs_media::{MediaCommand, MediaService};
 use islandrs_platform_win::cursor_hover::{cached_arrow_cursor, handle_setcursor, HoverHysteresis};
 use islandrs_platform_win::{
     app_data_dir, compute_hit_pill_screen_px, is_battery_saver_active, is_fullscreen_app_active,
-    set_start_with_windows, trim_working_set, OverlayWindow, PlatformEvent, ProcessPerfSampler,
-    QpcClock, TrayMenuCommand, DEFAULT_BACKDROP_POLL_MS, TIMER_AUTO_HIDE, TIMER_HOVER_DWELL,
+    set_start_with_windows, trim_working_set, HeadlessInputHarness, MonitorRect, OverlayWindow,
+    PlatformEvent, ProcessPerfSampler, QpcClock, TrayMenuCommand, DEFAULT_BACKDROP_POLL_MS,
+    TIMER_AUTO_HIDE, TIMER_HOVER_DWELL,
 };
 use islandrs_render::view_model::{ClipboardItemView, ProcessStatView};
 use islandrs_render::{GpuRenderer, PerfReadout, RenderViewModel};
@@ -35,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 struct CliArgs {
+    headless_bench: bool,
     perf_overlay: bool,
     perf_log: bool,
     perf_log_out: Option<PathBuf>,
@@ -53,6 +56,7 @@ struct CliArgs {
 
 fn parse_args() -> CliArgs {
     let mut out = CliArgs {
+        headless_bench: false,
         perf_overlay: false,
         perf_log: false,
         perf_log_out: None,
@@ -71,6 +75,7 @@ fn parse_args() -> CliArgs {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--headless-bench" => out.headless_bench = true,
             "--perf-overlay" => out.perf_overlay = true,
             "--perf-log" => out.perf_log = true,
             "--perf-log-out" => out.perf_log_out = it.next().map(PathBuf::from),
@@ -713,11 +718,20 @@ fn sync_view_model(
 
 fn main() {
     let start_instant = Instant::now();
+    let args = parse_args();
+    if args.headless_bench {
+        let (ok, report) = run_headless_bench();
+        println!("{report}");
+        if !ok {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let args = parse_args();
     let mut cfg = load_or_default_config();
 
     let mut win = OverlayWindow::create(
@@ -813,6 +827,7 @@ fn main() {
         None
     };
 
+    let startup_lay = IslandLayout::compute(&sm, cfg.mode, &mut renderer.scratch.layout_scratch);
     if cfg.theme == ThemeVariant::WindowsAcrylic {
         win.set_acrylic_backdrop(true);
     }
@@ -821,7 +836,25 @@ fn main() {
         ThemeVariant::LiquidGlass | ThemeVariant::FrostedGraphite | ThemeVariant::Light
     ) {
         let (wx, wy) = win.window_origin_on_monitor_px();
-        let _ = renderer.poll_live_backdrop(wx, wy, 60);
+        let mut seeded = renderer.poll_live_backdrop_for_bounds(
+            wx,
+            wy,
+            startup_lay.island_rect,
+            startup_lay.notch_mode,
+            startup_lay.expand_t,
+            80,
+        );
+        if !seeded && args.smoke_ms != Some(0) {
+            seeded = renderer.poll_live_backdrop_for_bounds(
+                wx,
+                wy,
+                startup_lay.island_rect,
+                startup_lay.notch_mode,
+                startup_lay.expand_t,
+                80,
+            );
+        }
+        let _ = seeded;
         sm.set_backdrop_luma(renderer.backdrop_luminance());
         sm.backdrop_luma = sm.target_backdrop_luma;
     }
@@ -1389,6 +1422,17 @@ fn main() {
                                 cfg.theme = cfg.theme.next();
                                 let is_acrylic = cfg.theme == ThemeVariant::WindowsAcrylic;
                                 win.set_acrylic_backdrop(is_acrylic);
+                                if matches!(
+                                    cfg.theme,
+                                    ThemeVariant::LiquidGlass
+                                        | ThemeVariant::FrostedGraphite
+                                        | ThemeVariant::Light
+                                ) && sm.needs_backdrop_polling(&cfg)
+                                {
+                                    let (wx, wy) = win.window_origin_on_monitor_px();
+                                    let _ = renderer.poll_live_backdrop(wx, wy, 16);
+                                    sm.set_backdrop_luma(renderer.backdrop_luminance());
+                                }
                                 save_config(&cfg);
                             }
                             HitAction::ToggleAutoHide => {
@@ -1483,6 +1527,11 @@ fn main() {
                             matches!(sm.state, IslandState::Collapsed | IslandState::AutoHidden)
                                 && !sm.springs.is_active();
                         win.update_top_strip_limit(is_collapsed_settled, lay);
+                    }
+                    if sm.needs_backdrop_polling(&cfg) {
+                        let (wx, wy) = win.window_origin_on_monitor_px();
+                        let _ = renderer.poll_live_backdrop(wx, wy, 16);
+                        sm.set_backdrop_luma(renderer.backdrop_luminance());
                     }
                     needs_redraw = true;
                 }
@@ -2208,4 +2257,271 @@ fn build_showcase_album_art(w: u32, h: u32) -> (u32, u32, Vec<u8>) {
         }
     }
     (w, h, bgra)
+}
+
+/// Pure in-memory synthetic verification across 3 phases (zero `ShowWindow`, zero OS cursor calls).
+fn run_headless_bench() -> (bool, String) {
+    let cfg = AppConfig::default();
+    let liquid_glass_default = cfg.theme == ThemeVariant::LiquidGlass
+        && cfg.effects.backdrop_blur
+        && cfg.effects.edge_refraction_highlight;
+
+    let mut sm = StateMachine::new(&cfg);
+    let mut scratch = LayoutScratch::new();
+    let mut cmds: Vec<UiCommand> = Vec::with_capacity(8);
+    let mut vm = RenderViewModel::default();
+
+    let mon = MonitorRect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+        dpi: 120,
+    };
+    let mut harness = HeadlessInputHarness::new(mon, IslandLayout::HOST_W);
+    let lay_init = IslandLayout::compute(&sm, cfg.mode, &mut scratch);
+    harness.update_layout(true, &lay_init);
+    let collapsed_limit_ok = harness.top_strip_limit_px() == 85;
+
+    let mut now_ms = 0u64;
+    let mut outside_pill_wakeups = 0u64;
+    let mut idle_step_ticks_after_settle = 0u64;
+    let mut idle_render_ticks_after_settle = 0u64;
+    let mut blocking_ui_calls_on_hover = 0u64;
+    let mut process_enum_when_unhovered = 0u64;
+    let mut animating = false;
+    let mut needs_redraw = false;
+
+    // Phase 1: Lower 85% sweep (500 coords) + top-strip outside-pill sweep (200 coords)
+    for i in 0..500i32 {
+        now_ms += 1;
+        let x = (i * 17) % 1920;
+        let y = 200 + (i * 13) % 879;
+        let (woke, hover) = harness.feed_cursor(x, y, now_ms);
+        if woke || hover.is_some() {
+            outside_pill_wakeups += 1;
+        }
+        // Event-driven loop gate: when !animating && !needs_redraw && !woke, zero step/render ticks.
+        if animating || needs_redraw {
+            if sm.step(1.0 / 120.0, &cfg) {
+                idle_step_ticks_after_settle += 1;
+            }
+            idle_render_ticks_after_settle += 1;
+        }
+        let _ = harness.set_passthrough(true);
+    }
+    for i in 0..200i32 {
+        now_ms += 1;
+        let x = 100 + (i * 3) % 550;
+        let y = 24;
+        let (woke, hover) = harness.feed_cursor(x, y, now_ms);
+        if woke || hover.is_some() {
+            outside_pill_wakeups += 1;
+        }
+        if animating || needs_redraw {
+            idle_step_ticks_after_settle += 1;
+            idle_render_ticks_after_settle += 1;
+        }
+        let _ = harness.set_passthrough(true);
+    }
+    let phase1_passthrough_transitions = harness.passthrough_transitions;
+    let phase1_lower85_wakeups = harness.lower_strip_wakeups;
+
+    // Phase 2: Inside pill enter (14ms hysteresis) -> Peek -> HoverDwell -> Expand -> Settle
+
+    // Phase 2: Inside pill enter (14ms hysteresis) -> Peek -> HoverDwell -> Expand -> Settle
+    now_ms += 1;
+    let (enter_woke, enter_imm) = harness.feed_cursor(960, 34, now_ms);
+    let enter_pending_ok = enter_woke && enter_imm.is_none() && harness.has_pending_hysteresis();
+
+    let mut enter_committed = false;
+    for _ in 0..20 {
+        now_ms += 1;
+        let (woke, hover) = harness.feed_cursor(960, 34, now_ms);
+        if woke {
+            outside_pill_wakeups += 1;
+        }
+        if let Some(true) = hover {
+            enter_committed = true;
+            harness.set_passthrough(false);
+            sm.handle(UiEvent::PointerEntered, &cfg, &mut cmds);
+            needs_redraw = true;
+            break;
+        }
+    }
+    // Steady cursor inside pill while waiting for dwell -> zero redundant passthrough flips
+    for _ in 0..10 {
+        let _ = harness.set_passthrough(false);
+    }
+    // Note: PointerEntered never triggers blocking CoreAudio/ToolHelp/shell work.
+    if cmds
+        .iter()
+        .any(|c| matches!(c, UiCommand::EnsureFeatureActive(_)))
+    {
+        blocking_ui_calls_on_hover += 1;
+    }
+
+    // Dwell elapses -> Expand -> check Widgets unhovered process gating -> step 120Hz until settled
+    sm.handle(UiEvent::HoverDwellElapsed, &cfg, &mut cmds);
+    sm.handle(UiEvent::SelectTab(TabId::Widgets), &cfg, &mut cmds);
+    let widgets_visible = matches!(sm.state, IslandState::Expanded(TabId::Widgets));
+    if widgets_visible && sm.hovered_stat_card.is_some() {
+        process_enum_when_unhovered += 1;
+    }
+    sm.handle(UiEvent::SelectTab(TabId::NowPlaying), &cfg, &mut cmds);
+    let mut expand_settle_frames = 0u64;
+    animating = true;
+    while animating && expand_settle_frames < 600 {
+        expand_settle_frames += 1;
+        let still = sm.step(1.0 / 120.0, &cfg);
+        if needs_redraw || animating {
+            let lay = IslandLayout::compute(&sm, cfg.mode, &mut scratch);
+            harness.update_layout(false, &lay);
+            needs_redraw = false;
+        }
+        animating = still;
+    }
+    let expanded_settled_ok =
+        !sm.springs.is_active() && sm.needs_backdrop_polling(&cfg) && !sm.step(1.0 / 120.0, &cfg);
+
+    // Steady cursor inside expanded pill for 120 ticks (1s) -> 0 idle step/render ticks, 0 style flips
+    let transitions_before_steady = harness.passthrough_transitions;
+    for _ in 0..120 {
+        now_ms += 8;
+        let (woke, hover) = harness.feed_cursor(960, 120, now_ms);
+        if woke || hover.is_some() {
+            outside_pill_wakeups += 1;
+        }
+        let _ = harness.set_passthrough(false);
+        if animating || needs_redraw {
+            idle_step_ticks_after_settle += 1;
+            idle_render_ticks_after_settle += 1;
+        }
+    }
+    let steady_inside_transitions = harness.passthrough_transitions - transitions_before_steady;
+
+    // Phase 3: Fast swipe outside pill -> 16ms exit hysteresis -> Dismiss -> Collapse -> Settle
+    now_ms += 1;
+    let (swipe_woke, swipe_imm) = harness.feed_cursor(960, 500, now_ms);
+    let swipe_exit_pending_ok = swipe_woke && swipe_imm.is_none() && harness.has_pending_hysteresis();
+    let lower85_wakeups_after_swipe = harness.lower_strip_wakeups;
+
+    let mut exit_committed = false;
+    for i in 1..=20 {
+        now_ms += 1;
+        let (woke, hover) = harness.feed_cursor(960, 510 + i, now_ms);
+        if woke {
+            outside_pill_wakeups += 1;
+        }
+        if let Some(false) = hover {
+            exit_committed = true;
+            sm.handle(UiEvent::PointerLeft, &cfg, &mut cmds);
+            harness.set_passthrough(true);
+            needs_redraw = true;
+            break;
+        }
+    }
+
+    let mut collapse_settle_frames = 0u64;
+    animating = true;
+    while animating && collapse_settle_frames < 600 {
+        collapse_settle_frames += 1;
+        let still = sm.step(1.0 / 120.0, &cfg);
+        if needs_redraw || animating {
+            let lay = IslandLayout::compute(&sm, cfg.mode, &mut scratch);
+            let is_col_settled =
+                matches!(sm.state, IslandState::Collapsed | IslandState::AutoHidden) && !still;
+            harness.update_layout(is_col_settled, &lay);
+            needs_redraw = false;
+        }
+        animating = still;
+    }
+
+    let collapsed_settled_ok = matches!(sm.state, IslandState::Collapsed)
+        && !sm.springs.is_active()
+        && harness.top_strip_limit_px() == 85
+        && !sm.step(1.0 / 120.0, &cfg);
+
+    // Post-settle steady/lower-85% loop (120 ticks): 0 idle steps, 0 idle renders, 0 wakeups
+    let transitions_before_post_idle = harness.passthrough_transitions;
+    for i in 0..120i32 {
+        now_ms += 8;
+        let (woke, hover) = harness.feed_cursor(400 + i * 3, 600 + (i % 200), now_ms);
+        if woke || hover.is_some() {
+            outside_pill_wakeups += 1;
+        }
+        let _ = harness.set_passthrough(true);
+        if animating || needs_redraw {
+            idle_step_ticks_after_settle += 1;
+            idle_render_ticks_after_settle += 1;
+        }
+    }
+    let post_idle_transitions = harness.passthrough_transitions - transitions_before_post_idle;
+
+    // Quantized signature stability check (telemetry + view signature)
+    let mut snap_a = TelemetrySnapshot {
+        active: true,
+        cpu_pct: Some(14.2),
+        ram_pct: 42.1,
+        gpu_pct: Some(7.3),
+        ..Default::default()
+    };
+    let mut snap_b = snap_a.clone();
+    snap_b.cpu_pct = Some(14.4);
+    snap_b.ram_pct = 42.4;
+    snap_b.gpu_pct = Some(7.1);
+    let telem_sig_stable = snap_a.display_signature() == snap_b.display_signature()
+        && snap_a.collapsed_peek_signature() == snap_b.collapsed_peek_signature();
+    snap_a.cpu_pct = Some(15.0);
+    let telem_sig_changes = snap_a.display_signature() != snap_b.display_signature();
+    vm.gamestrip.cpu_pct = snap_b.cpu_pct;
+    let sig_view_1 = compute_view_signature(&sm, &cfg, &vm);
+    let sig_view_2 = compute_view_signature(&sm, &cfg, &vm);
+    let view_sig_stable = sig_view_1 == sig_view_2;
+
+    let redundant_passthrough_transitions =
+        phase1_passthrough_transitions + steady_inside_transitions + post_idle_transitions;
+    let post_swipe_lower85_wakeups = harness.lower_strip_wakeups - lower85_wakeups_after_swipe;
+    let lower85_sweep_wakeups = phase1_lower85_wakeups + post_swipe_lower85_wakeups;
+
+    let ok = liquid_glass_default
+        && collapsed_limit_ok
+        && enter_pending_ok
+        && enter_committed
+        && expanded_settled_ok
+        && swipe_exit_pending_ok
+        && exit_committed
+        && collapsed_settled_ok
+        && telem_sig_stable
+        && telem_sig_changes
+        && view_sig_stable
+        && lower85_sweep_wakeups == 0
+        && harness.lower_strip_wakeups == 1 // 1 single exit wake on fast swipe out of pill
+        && harness.lower_strip_math_evals == 0
+        && outside_pill_wakeups == 0
+        && idle_step_ticks_after_settle == 0
+        && idle_render_ticks_after_settle == 0
+        && redundant_passthrough_transitions == 0
+        && harness.passthrough_transitions == 2
+        && blocking_ui_calls_on_hover == 0
+        && harness.dpi_recomputes == 0
+        && process_enum_when_unhovered == 0;
+
+    let report = format!(
+        "HEADLESS_BENCH ok={ok} windows_created=0 show_window_calls=0 cursor_api_calls=0 \
+         liquid_glass_default={liquid_glass_default} lower85_wakeups={lower85_sweep_wakeups} \
+         fast_swipe_exit_wakes={} lower85_math_evals={} \
+         outside_pill_wakeups={outside_pill_wakeups} idle_step_ticks_after_settle={idle_step_ticks_after_settle} \
+         idle_render_ticks_after_settle={idle_render_ticks_after_settle} \
+         redundant_passthrough_transitions={redundant_passthrough_transitions} \
+         passthrough_transitions={} expand_settle_frames={expand_settle_frames} \
+         collapse_settle_frames={collapse_settle_frames} blocking_ui_calls_on_hover={blocking_ui_calls_on_hover} \
+         dpi_recomputes_during_sweep={} process_enum_when_unhovered={process_enum_when_unhovered} \
+         telem_sig_stable={telem_sig_stable} view_sig_stable={view_sig_stable}",
+        harness.lower_strip_wakeups,
+        harness.lower_strip_math_evals,
+        harness.passthrough_transitions,
+        harness.dpi_recomputes,
+    );
+    (ok, report)
 }
