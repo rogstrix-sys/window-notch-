@@ -105,6 +105,12 @@ impl DampedSpring {
     /// Returns `true` while still animating, or `false` once settled and snapped.
     #[inline]
     pub fn step(&mut self, dt: f32) -> bool {
+        if !self.value.is_finite() || !self.velocity.is_finite() || !self.target.is_finite() {
+            self.value = if self.target.is_finite() { self.target } else { 0.0 };
+            self.target = self.value;
+            self.velocity = 0.0;
+            return false;
+        }
         if self.is_settled() {
             self.value = self.target;
             self.velocity = 0.0;

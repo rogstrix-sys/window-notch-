@@ -4,11 +4,14 @@
 //! `MsgWaitForMultipleObjectsEx` loop, DPI/multi-monitor, fullscreen/battery, and metrics.
 
 pub mod cursor_hover;
+pub mod desktop;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, RwLock};
+use std::thread::JoinHandle;
 
 use cursor_hover::{cached_arrow_cursor, handle_setcursor, monotonic_ms, HoverHysteresis};
 use islandrs_core::layout::{notch_ear_radius_dip, pill_hit_test_px, IslandLayout, RectF};
@@ -32,7 +35,7 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetProcessTimes, SetEvent,
+    CreateEventW, GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, SetEvent,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
@@ -50,20 +53,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, KillTimer, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HHOOK,
-    HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MA_NOACTIVATE, MF_STRING,
-    MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetAncestor,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW,
+    RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HHOOK, HICON,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MA_NOACTIVATE, MF_STRING, MSG,
+    MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLIPBOARDUPDATE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_POPUP,
 };
 
@@ -97,6 +101,7 @@ static HIT_TOP_STRIP_LIMIT_PX: AtomicI32 = AtomicI32::new(i32::MAX);
 static HIT_INSIDE_RAW: AtomicBool = AtomicBool::new(false);
 static HOVER_HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORCE_PASS_THROUGH: AtomicBool = AtomicBool::new(false);
+static MONITOR_CACHE: RwLock<Option<Vec<MonitorRect>>> = RwLock::new(None);
 
 /// Computes the physical screen-Y threshold for the fast `WH_MOUSE_LL` top-strip prefilter.
 #[inline]
@@ -163,11 +168,23 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
     {
         let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let top_limit = HIT_TOP_STRIP_LIMIT_PX.load(Ordering::Relaxed);
-        let inside = if ms.pt.y <= top_limit {
-            hit_pill_contains_screen_px(ms.pt.x, ms.pt.y)
-        } else {
-            false
-        };
+        // Nanosecond integer prefilter: skip all hit-pill loads & Bezier math in lower 85%+ of screen.
+        if ms.pt.y > top_limit {
+            if HIT_INSIDE_RAW.load(Ordering::Relaxed) {
+                HIT_INSIDE_RAW.store(false, Ordering::Relaxed);
+                let raw_hwnd = HOOK_HWND.load(Ordering::Relaxed);
+                if raw_hwnd != 0 {
+                    let _ = PostMessageW(
+                        HWND(raw_hwnd as *mut core::ffi::c_void),
+                        WM_APP_HOVER_CHANGE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
+        let inside = hit_pill_contains_screen_px(ms.pt.x, ms.pt.y);
         let prev = HIT_INSIDE_RAW.load(Ordering::Relaxed);
         if inside != prev {
             HIT_INSIDE_RAW.store(inside, Ordering::Relaxed);
@@ -183,6 +200,34 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+fn spawn_mouse_hook_thread(hinst: HINSTANCE) -> (u32, Option<JoinHandle<()>>) {
+    let raw_hinst = hinst.0 as usize;
+    let (tx, rx) = mpsc::sync_channel::<u32>(1);
+    let handle = std::thread::Builder::new()
+        .name("islandrs-mouse-hook".into())
+        .spawn(move || unsafe {
+            let hinst = HINSTANCE(raw_hinst as *mut core::ffi::c_void);
+            let mut msg = MSG::default();
+            // Force Windows message queue creation before publishing thread ID for WM_QUIT on Drop.
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0)
+                .unwrap_or_default();
+            let tid = GetCurrentThreadId();
+            let _ = tx.send(tid);
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+            if !mouse_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(mouse_hook);
+            }
+        })
+        .ok();
+    let tid = if handle.is_some() {
+        rx.recv().unwrap_or(0)
+    } else {
+        0
+    };
+    (tid, handle)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +300,27 @@ pub fn enumerate_monitors() -> Vec<MonitorRect> {
     list
 }
 
+/// Invalidates the cached monitor rects (called on `WM_DPICHANGED` / `WM_DISPLAYCHANGE`).
+pub fn invalidate_monitor_cache() {
+    if let Ok(mut guard) = MONITOR_CACHE.write() {
+        *guard = None;
+    }
+}
+
+fn with_cached_monitors<R>(f: impl FnOnce(&[MonitorRect]) -> R) -> R {
+    if let Ok(guard) = MONITOR_CACHE.read() {
+        if let Some(ref list) = *guard {
+            return f(list);
+        }
+    }
+    let list = enumerate_monitors();
+    let res = f(&list);
+    if let Ok(mut guard) = MONITOR_CACHE.write() {
+        *guard = Some(list);
+    }
+    res
+}
+
 fn monitor_rect_from_hwnd(hwnd: HWND) -> Option<MonitorRect> {
     unsafe {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -308,6 +374,7 @@ pub enum PlatformEvent {
     DpiOrDisplayChanged,
     PowerStatusChanged,
     ForegroundChanged,
+    ShowDesktopOrForeground,
     ClipboardUpdated,
     FilesDropped(Vec<PathBuf>),
     TrayCommand(TrayMenuCommand),
@@ -318,20 +385,23 @@ pub enum PlatformEvent {
 
 unsafe extern "system" fn fg_winevent_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
+    event: u32,
+    event_hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
+    if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MINIMIZEEND {
+        return;
+    }
     let raw_hwnd = HOOK_HWND.load(Ordering::Relaxed);
     if raw_hwnd != 0 {
         let _ = PostMessageW(
             HWND(raw_hwnd as *mut core::ffi::c_void),
             WM_APP_FOREGROUND,
-            WPARAM(0),
-            LPARAM(0),
+            WPARAM(event as usize),
+            LPARAM(event_hwnd.0 as isize),
         );
     }
 }
@@ -352,6 +422,10 @@ unsafe extern "system" fn wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowShared;
 
     match msg {
+        WM_WINDOWPOSCHANGING => {
+            desktop::handle_windowposchanging(hwnd, lparam);
+            LRESULT(0)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             if FORCE_PASS_THROUGH.load(Ordering::Relaxed) {
@@ -395,8 +469,21 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_FOREGROUND => {
+            let event = wparam.0 as u32;
+            let event_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
+            let fg = GetForegroundWindow();
+            let is_shell = desktop::is_shell_or_desktop_window(event_hwnd)
+                || desktop::is_shell_or_desktop_window(fg);
+            let is_show_desktop = event == EVENT_SYSTEM_MINIMIZEEND || is_shell;
+            if is_show_desktop {
+                desktop::reassert_topmost_no_resize(hwnd);
+            }
             if !ptr.is_null() {
-                (*ptr).events.push(PlatformEvent::ForegroundChanged);
+                (*ptr).events.push(if is_show_desktop {
+                    PlatformEvent::ShowDesktopOrForeground
+                } else {
+                    PlatformEvent::ForegroundChanged
+                });
             }
             LRESULT(0)
         }
@@ -496,6 +583,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            invalidate_monitor_cache();
             if !ptr.is_null() {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 48 {
@@ -506,6 +594,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            invalidate_monitor_cache();
             if !ptr.is_null() {
                 (*ptr).events.push(PlatformEvent::DpiOrDisplayChanged);
             }
@@ -556,14 +645,17 @@ impl Clone for WakeSignal {
 
 pub struct OverlayWindow {
     hwnd: HWND,
-    mouse_hook: HHOOK,
+    mouse_hook_tid: u32,
+    mouse_hook_thread: Option<JoinHandle<()>>,
     fg_hook: HWINEVENTHOOK,
+    minimize_end_hook: HWINEVENTHOOK,
     tray_icon: Option<HICON>,
     wake_event: windows::Win32::Foundation::HANDLE,
     shared: Box<WindowShared>,
     pub monitor: MonitorRect,
     pub host_w_dip: f32,
     pub host_h_dip: f32,
+    top_strip_bottom_dip: f32,
     passthrough_active: bool,
     acrylic_active: bool,
     backdrop_timer_active: bool,
@@ -588,11 +680,12 @@ impl OverlayWindow {
             };
             RegisterClassExW(&wc);
 
-            let monitors = enumerate_monitors();
-            let monitor = monitors
-                .get(monitor_index)
-                .copied()
-                .unwrap_or(monitors[0]);
+            let monitor = with_cached_monitors(|monitors| {
+                monitors
+                    .get(monitor_index)
+                    .copied()
+                    .unwrap_or(monitors[0])
+            });
             let scale = monitor.scale();
             let w_px = (host_w_dip * scale).round() as i32;
             let h_px = (host_h_dip * scale).round() as i32;
@@ -641,11 +734,19 @@ impl OverlayWindow {
             HIT_INSIDE_RAW.store(false, Ordering::SeqCst);
             HOVER_HOOK_ENABLED.store(true, Ordering::SeqCst);
             FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
-            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0)
-                .unwrap_or_default();
+            let (mouse_hook_tid, mouse_hook_thread) = spawn_mouse_hook_thread(hinst);
             let fg_hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(fg_winevent_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            let minimize_end_hook = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZEEND,
+                EVENT_SYSTEM_MINIMIZEEND,
                 None,
                 Some(fg_winevent_proc),
                 0,
@@ -662,14 +763,17 @@ impl OverlayWindow {
 
             let mut win = Self {
                 hwnd,
-                mouse_hook,
+                mouse_hook_tid,
+                mouse_hook_thread,
                 fg_hook,
+                minimize_end_hook,
                 tray_icon,
                 wake_event,
                 shared,
                 monitor,
                 host_w_dip,
                 host_h_dip,
+                top_strip_bottom_dip: host_h_dip,
                 passthrough_active: true,
                 acrylic_active: false,
                 backdrop_timer_active: false,
@@ -734,15 +838,9 @@ impl OverlayWindow {
         }
     }
 
+    #[inline]
     pub fn dpi(&self) -> f32 {
-        unsafe {
-            let d = GetDpiForWindow(self.hwnd);
-            if d == 0 {
-                self.monitor.dpi as f32
-            } else {
-                d as f32
-            }
-        }
+        self.monitor.dpi as f32
     }
 
     /// Synchronizes `self.monitor`, DPI scale, and the `WH_MOUSE_LL` top-strip prefilter
@@ -753,9 +851,33 @@ impl OverlayWindow {
             self.shared.scale = mon.scale();
         }
         HIT_TOP_STRIP_LIMIT_PX.store(
-            compute_top_strip_limit_px(self.monitor, self.host_h_dip),
+            compute_top_strip_limit_px(self.monitor, self.top_strip_bottom_dip),
             Ordering::Relaxed,
         );
+    }
+
+    /// Dynamically updates the `WH_MOUSE_LL` top-strip prefilter (`HIT_TOP_STRIP_LIMIT_PX`):
+    /// `collapsed_bottom + 24px` when settled collapsed/autohidden vs
+    /// `max_expanded_bottom + 24px` when peeking/expanded/animating.
+    pub fn update_top_strip_limit(&mut self, is_collapsed_settled: bool, lay: &IslandLayout) {
+        let bottom_dip = if is_collapsed_settled {
+            lay.island_rect.y + lay.island_rect.h
+        } else {
+            (lay.island_rect.y + lay.island_rect.h).max(322.0)
+        };
+        if (self.top_strip_bottom_dip - bottom_dip).abs() > 0.25 {
+            self.top_strip_bottom_dip = bottom_dip;
+            HIT_TOP_STRIP_LIMIT_PX.store(
+                compute_top_strip_limit_px(self.monitor, bottom_dip),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Returns current `HIT_TOP_STRIP_LIMIT_PX` in screen physical pixels.
+    #[inline]
+    pub fn current_top_strip_limit_px(&self) -> i32 {
+        HIT_TOP_STRIP_LIMIT_PX.load(Ordering::Relaxed)
     }
 
     /// Toggles ONLY `GWL_EXSTYLE` `WS_EX_TRANSPARENT` via `SetWindowLongPtrW` when
@@ -808,16 +930,32 @@ impl OverlayWindow {
         (0, 0)
     }
 
+    /// Returns `true` when `HoverHysteresis` has an active enter/exit debounce timer pending.
+    #[inline]
+    pub fn has_pending_hover_hysteresis(&self) -> bool {
+        self.shared.hover_hysteresis.has_pending()
+    }
+
     /// Fail-safe watchdog asserting `WS_EX_TRANSPARENT` ON whenever `force_strip` is active
-    /// or `is_collapsed_or_dismissing` is true and `GetCursorPos` is outside `HIT_PILL`.
+    /// or `is_settled_collapsed` is true (with no pending `HoverHysteresis` transition)
+    /// and `GetCursorPos` is outside `HIT_PILL`.
     /// Returns `true` if passthrough state flipped to ON.
     pub fn ensure_collapsed_passthrough_watchdog(
         &mut self,
-        is_collapsed_or_dismissing: bool,
+        is_settled_collapsed: bool,
         force_strip: bool,
     ) -> bool {
+        if self.passthrough_active {
+            return false;
+        }
+        if force_strip {
+            return self.evaluate_collapsed_passthrough_watchdog(false, true, (0, 0));
+        }
+        if !is_settled_collapsed || self.shared.hover_hysteresis.has_pending() {
+            return false;
+        }
         let cursor = Self::cursor_screen_pos();
-        self.evaluate_collapsed_passthrough_watchdog(is_collapsed_or_dismissing, force_strip, cursor)
+        self.evaluate_collapsed_passthrough_watchdog(true, false, cursor)
     }
 
     /// Evaluates the collapsed passthrough watchdog against an explicit screen-pixel cursor coordinate.
@@ -842,11 +980,13 @@ impl OverlayWindow {
 
     /// Repositions and resizes the static canvas HWND solely in response to `WM_DPICHANGED` / `WM_DISPLAYCHANGE`.
     pub fn reposition(&mut self, monitor_index: usize) {
-        let monitors = enumerate_monitors();
-        let monitor = monitors
-            .get(monitor_index)
-            .copied()
-            .unwrap_or(monitors[0]);
+        invalidate_monitor_cache();
+        let monitor = with_cached_monitors(|monitors| {
+            monitors
+                .get(monitor_index)
+                .copied()
+                .unwrap_or(monitors[0])
+        });
         self.monitor = monitor;
         let scale = monitor.scale();
         self.shared.scale = scale;
@@ -1006,11 +1146,17 @@ impl Drop for OverlayWindow {
             if let Some(ico) = self.tray_icon.take() {
                 let _ = DestroyIcon(ico);
             }
+            if !self.minimize_end_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.minimize_end_hook);
+            }
             if !self.fg_hook.is_invalid() {
                 let _ = UnhookWinEvent(self.fg_hook);
             }
-            if !self.mouse_hook.is_invalid() {
-                let _ = UnhookWindowsHookEx(self.mouse_hook);
+            if self.mouse_hook_tid != 0 {
+                let _ = PostThreadMessageW(self.mouse_hook_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(handle) = self.mouse_hook_thread.take() {
+                let _ = handle.join();
             }
             if !self.hwnd.is_invalid() {
                 let _ = DestroyWindow(self.hwnd);
@@ -1222,14 +1368,23 @@ pub fn is_battery_saver_active() -> bool {
 
 pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
     unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            if fg == self_hwnd || desktop::is_shell_or_desktop_window(fg) {
+                return false;
+            }
+            let root = GetAncestor(fg, GA_ROOT);
+            if !root.is_invalid() && desktop::is_shell_or_desktop_window(root) {
+                return false;
+            }
+        }
         if let Ok(state) = SHQueryUserNotificationState() {
             // Only exclusive D3D fullscreen pauses overlay; QUNS_BUSY fires on maximized IDEs/browsers.
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return true;
             }
         }
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == self_hwnd {
+        if fg.is_invalid() {
             return false;
         }
         let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
@@ -1240,18 +1395,19 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
         if GetWindowRect(fg, &mut fg_rect).is_err() {
             return false;
         }
-        let mons = enumerate_monitors();
-        for m in mons {
-            if fg_rect.left <= m.left
-                && fg_rect.top <= m.top
-                && fg_rect.right >= m.right
-                && fg_rect.bottom >= m.bottom
-            {
-                return true;
+        with_cached_monitors(|mons| {
+            for m in mons {
+                if fg_rect.left <= m.left
+                    && fg_rect.top <= m.top
+                    && fg_rect.right >= m.right
+                    && fg_rect.bottom >= m.bottom
+                {
+                    return true;
+                }
             }
-        }
+            false
+        })
     }
-    false
 }
 
 pub struct QpcClock {
@@ -1706,5 +1862,109 @@ mod tests {
         // Smoke-check live GetCursorPos wrapper without panicking
         let _pos = OverlayWindow::cursor_screen_pos();
         let _ = win.ensure_collapsed_passthrough_watchdog(false, true);
+    }
+
+    #[test]
+    fn overlay_window_has_null_parent_and_survives_windowposchanging() {
+        let _guard = test_lock();
+        let win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+            .expect("create overlay window");
+        unsafe {
+            let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(win.hwnd());
+            assert!(
+                parent.map(|h| h.is_invalid()).unwrap_or(true),
+                "overlay hwndParent must be NULL"
+            );
+
+            let mut rect_before = RECT::default();
+            assert!(GetWindowRect(win.hwnd(), &mut rect_before).is_ok());
+
+            let mut wp = windows::Win32::UI::WindowsAndMessaging::WINDOWPOS {
+                hwnd: win.hwnd(),
+                hwndInsertAfter: windows::Win32::UI::WindowsAndMessaging::HWND_BOTTOM,
+                x: rect_before.left,
+                y: rect_before.top,
+                cx: rect_before.right - rect_before.left,
+                cy: rect_before.bottom - rect_before.top,
+                flags: windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE,
+            };
+            let res = wnd_proc(
+                win.hwnd(),
+                WM_WINDOWPOSCHANGING,
+                WPARAM(0),
+                LPARAM(&mut wp as *mut _ as isize),
+            );
+            assert_eq!(res.0, 0);
+            assert_eq!(wp.hwndInsertAfter, HWND_TOPMOST);
+            assert_eq!(
+                wp.flags & windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+            );
+
+            desktop::reassert_topmost_no_resize(win.hwnd());
+            let mut rect_after = RECT::default();
+            assert!(GetWindowRect(win.hwnd(), &mut rect_after).is_ok());
+            assert_eq!(rect_before, rect_after);
+        }
+    }
+
+    #[test]
+    fn monitor_cache_populates_and_invalidates_cleanly() {
+        let _guard = test_lock();
+        invalidate_monitor_cache();
+        let count1 = with_cached_monitors(|m| m.len());
+        assert!(count1 >= 1);
+        let count2 = with_cached_monitors(|m| m.len());
+        assert_eq!(count1, count2);
+        invalidate_monitor_cache();
+        let count3 = with_cached_monitors(|m| m.len());
+        assert_eq!(count1, count3);
+    }
+
+    #[test]
+    fn dynamic_top_strip_limit_and_watchdog_pending_hysteresis_guard() {
+        let _guard = test_lock();
+        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+            .expect("create overlay window");
+        assert_ne!(win.mouse_hook_tid, 0);
+
+        let collapsed_lay = IslandLayout {
+            host_w: IslandLayout::HOST_W,
+            host_h: IslandLayout::HOST_H,
+            island_rect: RectF::new((IslandLayout::HOST_W - 216.0) * 0.5, 10.0, 216.0, 34.0),
+            corner_radius: 17.0,
+            notch_mode: false,
+            expand_t: 0.0,
+            tab_rects: [RectF::new(0.0, 0.0, 0.0, 0.0); 6],
+            content_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+            stat_card_rects: [RectF::new(0.0, 0.0, 0.0, 0.0); 4],
+        };
+        win.update_top_strip_limit(true, &collapsed_lay);
+        assert_eq!(
+            win.current_top_strip_limit_px(),
+            compute_top_strip_limit_px(win.monitor, 44.0)
+        );
+
+        let expanded_lay = IslandLayout {
+            island_rect: RectF::new((IslandLayout::HOST_W - 468.0) * 0.5, 10.0, 468.0, 256.0),
+            expand_t: 1.0,
+            ..collapsed_lay
+        };
+        win.update_top_strip_limit(false, &expanded_lay);
+        assert_eq!(
+            win.current_top_strip_limit_px(),
+            compute_top_strip_limit_px(win.monitor, 322.0)
+        );
+
+        // Watchdog must not clobber an in-flight HoverHysteresis enter transition
+        assert!(win.set_passthrough(false));
+        assert_eq!(win.shared.hover_hysteresis.update(true, 100), None);
+        assert!(win.has_pending_hover_hysteresis());
+        assert!(!win.ensure_collapsed_passthrough_watchdog(true, false));
+        assert!(!win.is_passthrough());
+        assert!(win.has_pending_hover_hysteresis());
     }
 }

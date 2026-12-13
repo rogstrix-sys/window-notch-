@@ -92,11 +92,20 @@ fn utf16_z_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+#[derive(Clone, Copy)]
+struct TopProcessCandidate {
+    cpu_pct: f32,
+    ram_mb: f32,
+    exe: [u16; 260],
+    len: usize,
+}
+
 pub struct ProcessSampler {
     prev_times: HashMap<u32, (u64, u64)>,
     next_times: HashMap<u32, (u64, u64)>,
     last_sample: Option<Instant>,
     logical_cpus: f64,
+    snapshot_calls: u64,
 }
 
 impl Default for ProcessSampler {
@@ -116,7 +125,12 @@ impl ProcessSampler {
             next_times: HashMap::with_capacity(256),
             last_sample: None,
             logical_cpus,
+            snapshot_calls: 0,
         }
+    }
+
+    pub fn snapshot_calls(&self) -> u64 {
+        self.snapshot_calls
     }
 
     pub fn reset(&mut self) {
@@ -134,6 +148,7 @@ impl ProcessSampler {
             .map(|t| now.duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
         self.next_times.clear();
+        self.snapshot_calls = self.snapshot_calls.saturating_add(1);
 
         let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
             Ok(h) if !h.is_invalid() => OwnedHandle(h),
@@ -145,11 +160,11 @@ impl ProcessSampler {
             ..Default::default()
         };
 
-        let mut stats = Vec::with_capacity(128);
+        let mut top: [Option<TopProcessCandidate>; 3] = [None, None, None];
         let mut ok = unsafe { Process32FirstW(snap.0, &mut pe).is_ok() };
         while ok {
             let pid = pe.th32ProcessID;
-            if pid != 0 {
+            if pid != 0 && pe.szExeFile[0] != 0 {
                 if let Ok(proc_h) =
                     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
                 {
@@ -200,14 +215,7 @@ impl ProcessSampler {
                             0.0
                         };
 
-                        let name = utf16_z_to_string(&pe.szExeFile);
-                        if !name.is_empty() {
-                            stats.push(ProcessStat {
-                                name,
-                                cpu_pct,
-                                ram_mb,
-                            });
-                        }
+                        insert_top3(&mut top, cpu_pct, ram_mb, &pe.szExeFile);
                     }
                 }
             }
@@ -218,13 +226,55 @@ impl ProcessSampler {
         self.next_times.clear();
         self.last_sample = Some(now);
 
-        stats.sort_by(|a, b| {
-            b.cpu_pct
-                .total_cmp(&a.cpu_pct)
-                .then_with(|| b.ram_mb.total_cmp(&a.ram_mb))
-        });
-        stats.truncate(3);
-        stats
+        let mut out = Vec::with_capacity(3);
+        for slot in top.into_iter().flatten() {
+            out.push(ProcessStat {
+                name: utf16_z_to_string(&slot.exe[..slot.len]),
+                cpu_pct: slot.cpu_pct,
+                ram_mb: slot.ram_mb,
+            });
+        }
+        out
+    }
+}
+
+#[inline]
+fn insert_top3(
+    top: &mut [Option<TopProcessCandidate>; 3],
+    cpu_pct: f32,
+    ram_mb: f32,
+    sz_exe: &[u16; 260],
+) {
+    let len = sz_exe.iter().position(|&c| c == 0).unwrap_or(sz_exe.len());
+    if len == 0 {
+        return;
+    }
+    let beats = |slot: &Option<TopProcessCandidate>| -> bool {
+        match slot {
+            None => true,
+            Some(c) => {
+                cpu_pct
+                    .total_cmp(&c.cpu_pct)
+                    .then_with(|| ram_mb.total_cmp(&c.ram_mb))
+                    == std::cmp::Ordering::Greater
+            }
+        }
+    };
+    let cand = TopProcessCandidate {
+        cpu_pct,
+        ram_mb,
+        exe: *sz_exe,
+        len,
+    };
+    if beats(&top[0]) {
+        top[2] = top[1].take();
+        top[1] = top[0].take();
+        top[0] = Some(cand);
+    } else if beats(&top[1]) {
+        top[2] = top[1].take();
+        top[1] = Some(cand);
+    } else if beats(&top[2]) {
+        top[2] = Some(cand);
     }
 }
 

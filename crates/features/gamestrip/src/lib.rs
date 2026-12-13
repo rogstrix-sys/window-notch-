@@ -18,6 +18,7 @@ pub mod processes;
 
 pub use processes::{CpuHistoryBuffer, ProcessSampler, ProcessStat, CPU_HISTORY_CAP};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,8 +51,81 @@ const DXGI_ETW_PROVIDER: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfe
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryCadence {
     Active1000Ms,
+    CollapsedPeek2000Ms,
     Idle3000Ms,
     Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetryDisplaySignature {
+    pub cpu_pct: Option<i32>,
+    pub ram_pct: i32,
+    pub gpu_pct: Option<i32>,
+    pub cpu_temp_c: Option<i32>,
+    pub gpu_temp_c: Option<i32>,
+    pub net_down_tenths: i64,
+    pub net_up_tenths: i64,
+    pub vram_mb: i32,
+    pub top_processes_sig: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeSignature {
+    CollapsedPeek {
+        cpu_pct: Option<i32>,
+        ram_pct: i32,
+        gpu_pct: Option<i32>,
+    },
+    Full(TelemetryDisplaySignature),
+}
+
+#[inline]
+fn round_opt_f32(v: Option<f32>) -> Option<i32> {
+    v.filter(|x| x.is_finite()).map(|x| x.round() as i32)
+}
+
+#[inline]
+fn round_f32(v: f32) -> i32 {
+    if v.is_finite() {
+        v.round() as i32
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn round_tenths_f64(v: f64) -> i64 {
+    if v.is_finite() {
+        (v * 10.0).round() as i64
+    } else {
+        0
+    }
+}
+
+fn hash_top_processes(procs: &[ProcessStat]) -> u64 {
+    if procs.is_empty() {
+        return 0;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for p in procs.iter().take(3) {
+        for &b in p.name.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        let cpu_tenths = if p.cpu_pct.is_finite() {
+            (p.cpu_pct * 10.0).round() as i32
+        } else {
+            0
+        };
+        let ram_mb = round_f32(p.ram_mb);
+        for val in [cpu_tenths, ram_mb] {
+            for b in val.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+        }
+    }
+    h
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +155,30 @@ pub struct TelemetrySnapshot {
     pub top_processes: Vec<ProcessStat>,
 }
 
+impl TelemetrySnapshot {
+    pub fn display_signature(&self) -> TelemetryDisplaySignature {
+        TelemetryDisplaySignature {
+            cpu_pct: round_opt_f32(self.cpu_pct),
+            ram_pct: round_f32(self.ram_pct),
+            gpu_pct: round_opt_f32(self.gpu_pct),
+            cpu_temp_c: round_opt_f32(self.cpu_temp_c),
+            gpu_temp_c: round_opt_f32(self.gpu_temp_c),
+            net_down_tenths: round_tenths_f64(self.net_down_mb_s),
+            net_up_tenths: round_tenths_f64(self.net_up_mb_s),
+            vram_mb: round_f32(self.vram_used_mb),
+            top_processes_sig: hash_top_processes(&self.top_processes),
+        }
+    }
+
+    pub fn collapsed_peek_signature(&self) -> (Option<i32>, i32, Option<i32>) {
+        (
+            round_opt_f32(self.cpu_pct),
+            round_f32(self.ram_pct),
+            round_opt_f32(self.gpu_pct),
+        )
+    }
+}
+
 pub type GameStripSnapshot = TelemetrySnapshot;
 
 struct ControlState {
@@ -92,6 +190,7 @@ struct ControlState {
 pub struct TelemetryService {
     latest: Arc<Mutex<TelemetrySnapshot>>,
     ctrl: Arc<(Mutex<ControlState>, Condvar)>,
+    process_snapshot_calls: Arc<AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -112,17 +211,24 @@ impl TelemetryService {
             }),
             Condvar::new(),
         ));
+        let process_snapshot_calls = Arc::new(AtomicU64::new(0));
         let l2 = Arc::clone(&latest);
         let c2 = Arc::clone(&ctrl);
+        let p2 = Arc::clone(&process_snapshot_calls);
         let handle = std::thread::Builder::new()
             .name("islandrs-telemetry".into())
-            .spawn(move || worker_loop(l2, c2, wake))
+            .spawn(move || worker_loop(l2, c2, p2, wake))
             .ok();
         Self {
             latest,
             ctrl,
+            process_snapshot_calls,
             handle,
         }
+    }
+
+    pub fn process_snapshot_calls(&self) -> u64 {
+        self.process_snapshot_calls.load(Ordering::Relaxed)
     }
 
     pub fn set_cadence(&self, cadence: TelemetryCadence) {
@@ -201,11 +307,13 @@ pub fn probe_etw_dxgi_permission() -> FpsMethod {
 fn worker_loop(
     latest: Arc<Mutex<TelemetrySnapshot>>,
     ctrl: Arc<(Mutex<ControlState>, Condvar)>,
+    process_snapshot_calls: Arc<AtomicU64>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let fps_method = probe_etw_dxgi_permission();
     let mut pdh = PdhTelemetry::new();
     let nvml = NvmlHandle::try_load();
+    let mut dxgi = DxgiVramSampler::new();
     let mut cpu_temp = CpuTempReader::new();
     let mut net = NetSampler::new();
     let mut cpu_ring = RingBuf::new();
@@ -224,9 +332,10 @@ fn worker_loop(
     let mut last_tick = Instant::now();
     let mut prev_thread_100ns = current_thread_cpu_100ns();
     let mut first_delta_done = false;
+    let mut last_wake_sig: Option<WakeSignature> = None;
 
     loop {
-        let include_processes = {
+        let (cadence, include_processes) = {
             let (lock, cv) = &*ctrl;
             let mut g = match lock.lock() {
                 Ok(g) => g,
@@ -244,6 +353,7 @@ fn worker_loop(
             }
             let wait_dur = match g.cadence {
                 TelemetryCadence::Active1000Ms => Duration::from_millis(1000),
+                TelemetryCadence::CollapsedPeek2000Ms => Duration::from_millis(2000),
                 TelemetryCadence::Idle3000Ms => Duration::from_millis(3000),
                 TelemetryCadence::Paused => Duration::from_millis(1000),
             };
@@ -257,7 +367,7 @@ fn worker_loop(
             if g2.cadence == TelemetryCadence::Paused {
                 continue;
             }
-            g2.include_processes
+            (g2.cadence, g2.include_processes)
         };
 
         let dt = last_tick.elapsed().as_secs_f64().max(0.1);
@@ -288,7 +398,9 @@ fn worker_loop(
 
         let top_processes = if include_processes {
             proc_was_active = true;
-            proc_sampler.sample_top_3()
+            let res = proc_sampler.sample_top_3();
+            process_snapshot_calls.store(proc_sampler.snapshot_calls(), Ordering::Relaxed);
+            res
         } else {
             if proc_was_active {
                 proc_sampler.reset();
@@ -298,7 +410,7 @@ fn worker_loop(
         };
 
         let (ram_used_gb, ram_total_gb, ram_pct) = sample_global_memory();
-        let (dxgi_used_mb, dxgi_total_mb) = sample_dxgi_vram_mb();
+        let (dxgi_used_mb, dxgi_total_mb) = dxgi.sample();
 
         let (gpu_pct, vram_used_mb, vram_total_mb, gpu_temp_c) = if let Some(nv) = nvml
             .as_ref()
@@ -335,28 +447,45 @@ fn worker_loop(
         let telemetry_cpu_pct =
             ((d_cpu_100ns as f64 / (dt * 10_000_000.0 * cpus)) * 100.0) as f32;
 
+        let snap = TelemetrySnapshot {
+            active: true,
+            cpu_pct,
+            ram_used_gb,
+            ram_total_gb,
+            ram_pct,
+            gpu_pct,
+            vram_used_mb,
+            vram_total_mb,
+            gpu_temp_c,
+            cpu_temp_c,
+            net_down_mb_s,
+            net_up_mb_s,
+            fps_text,
+            telemetry_cpu_pct,
+            cpu_history,
+            cpu_history_len,
+            top_processes,
+        };
+
+        let wake_sig = match cadence {
+            TelemetryCadence::CollapsedPeek2000Ms => {
+                let (c, r, g) = snap.collapsed_peek_signature();
+                WakeSignature::CollapsedPeek {
+                    cpu_pct: c,
+                    ram_pct: r,
+                    gpu_pct: g,
+                }
+            }
+            _ => WakeSignature::Full(snap.display_signature()),
+        };
+
         if let Ok(mut g) = latest.lock() {
-            *g = TelemetrySnapshot {
-                active: true,
-                cpu_pct,
-                ram_used_gb,
-                ram_total_gb,
-                ram_pct,
-                gpu_pct,
-                vram_used_mb,
-                vram_total_mb,
-                gpu_temp_c,
-                cpu_temp_c,
-                net_down_mb_s,
-                net_up_mb_s,
-                fps_text,
-                telemetry_cpu_pct,
-                cpu_history,
-                cpu_history_len,
-                top_processes,
-            };
+            *g = snap;
         }
-        wake();
+        if last_wake_sig != Some(wake_sig) {
+            last_wake_sig = Some(wake_sig);
+            wake();
+        }
     }
 }
 
@@ -378,36 +507,95 @@ pub fn sample_global_memory() -> (f64, f64, f32) {
     (0.0, 0.0, 0.0)
 }
 
-fn sample_dxgi_vram_mb() -> (f32, f32) {
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return (0.0, 0.0);
+struct DxgiVramSampler {
+    _factory: Option<IDXGIFactory1>,
+    adapter: Option<IDXGIAdapter3>,
+    total_mb: f32,
+    factory_creations: u64,
+}
+
+impl DxgiVramSampler {
+    fn new() -> Self {
+        let mut s = Self {
+            _factory: None,
+            adapter: None,
+            total_mb: 0.0,
+            factory_creations: 0,
         };
-        let mut best_dedicated = 0usize;
-        let mut best_used_mb = 0.0f32;
-        let mut best_total_mb = 0.0f32;
-        let mut idx = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(idx) {
-            idx += 1;
-            if let Ok(desc) = adapter.GetDesc1() {
-                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                    continue;
-                }
-                if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
-                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                    if adapter3
-                        .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-                        .is_ok()
-                        && desc.DedicatedVideoMemory >= best_dedicated
-                    {
-                        best_dedicated = desc.DedicatedVideoMemory;
-                        best_used_mb = info.CurrentUsage as f32 / (1024.0 * 1024.0);
-                        best_total_mb = desc.DedicatedVideoMemory as f32 / (1024.0 * 1024.0);
+        s.recreate();
+        s
+    }
+
+    fn recreate(&mut self) {
+        self._factory = None;
+        self.adapter = None;
+        self.total_mb = 0.0;
+        self.factory_creations = self.factory_creations.saturating_add(1);
+
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return;
+            };
+            let mut best_dedicated = 0usize;
+            let mut best_adapter: Option<IDXGIAdapter3> = None;
+            let mut best_total_mb = 0.0f32;
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                if let Ok(desc) = adapter.GetDesc1() {
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                        continue;
+                    }
+                    if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
+                        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                        if adapter3
+                            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                            .is_ok()
+                            && desc.DedicatedVideoMemory >= best_dedicated
+                        {
+                            best_dedicated = desc.DedicatedVideoMemory;
+                            best_total_mb = desc.DedicatedVideoMemory as f32 / (1024.0 * 1024.0);
+                            best_adapter = Some(adapter3);
+                        }
                     }
                 }
             }
+            if best_adapter.is_some() {
+                self._factory = Some(factory);
+                self.adapter = best_adapter;
+                self.total_mb = best_total_mb;
+            }
         }
-        (best_used_mb, best_total_mb)
+    }
+
+    fn sample(&mut self) -> (f32, f32) {
+        let Some(ref adapter3) = self.adapter else {
+            return (0.0, 0.0);
+        };
+        unsafe {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .is_ok()
+            {
+                return (info.CurrentUsage as f32 / (1024.0 * 1024.0), self.total_mb);
+            }
+            // Device reset or adapter invalidation: re-create factory + adapter once and retry.
+            self.recreate();
+            if let Some(ref retry_adapter) = self.adapter {
+                let mut retry_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                if retry_adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut retry_info)
+                    .is_ok()
+                {
+                    return (
+                        retry_info.CurrentUsage as f32 / (1024.0 * 1024.0),
+                        self.total_mb,
+                    );
+                }
+            }
+        }
+        (0.0, 0.0)
     }
 }
 
@@ -481,6 +669,7 @@ struct PdhTelemetry {
     query: isize,
     cpu_counter: Option<isize>,
     gpu_counter: Option<isize>,
+    gpu_buf: Vec<u8>,
     luid_sums: Vec<(u64, f64)>,
 }
 
@@ -513,6 +702,7 @@ impl PdhTelemetry {
                 query,
                 cpu_counter: if cpu_ok { Some(cpu_counter) } else { None },
                 gpu_counter: if gpu_ok { Some(gpu_counter) } else { None },
+                gpu_buf: vec![0u8; 16 * 1024],
                 luid_sums: Vec::with_capacity(8),
             })
         }
@@ -547,30 +737,36 @@ impl PdhTelemetry {
     }
 
     unsafe fn read_gpu_3d_sum(&mut self, counter: isize) -> Option<f32> {
-        let mut buf_size = 0u32;
+        const PDH_MORE_DATA_CODE: u32 = 0x8000_07D2;
+        if self.gpu_buf.is_empty() {
+            self.gpu_buf.resize(16 * 1024, 0);
+        }
+        let mut buf_size = self.gpu_buf.len() as u32;
         let mut item_count = 0u32;
-        let _ = PdhGetFormattedCounterArrayW(
+        let mut status = PdhGetFormattedCounterArrayW(
             counter,
             PDH_FMT_DOUBLE,
             &mut buf_size,
             &mut item_count,
-            None,
+            Some(self.gpu_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
         );
-        if buf_size == 0 || item_count == 0 {
+        if status == PDH_MORE_DATA_CODE {
+            if (buf_size as usize) > self.gpu_buf.len() {
+                self.gpu_buf.resize(buf_size as usize, 0);
+            }
+            item_count = 0;
+            status = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                Some(self.gpu_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
+            );
+        }
+        if status != 0 || item_count == 0 {
             return None;
         }
-        let mut buf = vec![0u8; buf_size as usize];
-        let items_ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            Some(items_ptr),
-        ) != 0
-        {
-            return None;
-        }
+        let items_ptr = self.gpu_buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W;
         let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
         self.luid_sums.clear();
         for item in items {
@@ -635,22 +831,65 @@ mod tests {
         assert!((0.0..=100.0).contains(&pct));
 
         let _ = probe_etw_dxgi_permission();
-        let (used_vram, total_vram) = sample_dxgi_vram_mb();
+        let mut dxgi = DxgiVramSampler::new();
+        let (used_vram, total_vram) = dxgi.sample();
         assert!(used_vram >= 0.0 && total_vram >= 0.0);
+        let _ = dxgi.sample();
+        assert_eq!(dxgi.factory_creations, 1);
     }
 
     #[test]
     fn pdh_cpu_utility_and_nvml_smoke() {
         let mut pdh = PdhTelemetry::new().expect("PDH query");
+        let buf_ptr_before = pdh.gpu_buf.as_ptr();
         assert!(pdh.collect_baseline());
         std::thread::sleep(Duration::from_millis(1000));
         let (cpu, _gpu) = pdh.collect_and_read();
         let cpu_val = cpu.expect("CPU % Processor Utility delta after 1000ms");
         assert!((0.0..=100.0).contains(&cpu_val));
+        let _ = pdh.collect_and_read();
+        if pdh.gpu_buf.capacity() == 16 * 1024 {
+            assert_eq!(pdh.gpu_buf.as_ptr(), buf_ptr_before);
+        }
         if let Some(nv) = NvmlHandle::try_load() {
             let s = nv.sample().expect("NVML sample");
             assert!(s.vram_total_mb > 0.0);
         }
+    }
+
+    #[test]
+    fn display_signature_quantizes_and_suppresses_unchanged_wakes() {
+        let mut a = TelemetrySnapshot {
+            active: true,
+            cpu_pct: Some(12.2),
+            ram_pct: 45.4,
+            gpu_pct: Some(8.1),
+            cpu_temp_c: Some(54.3),
+            gpu_temp_c: Some(41.2),
+            net_down_mb_s: 1.24,
+            net_up_mb_s: 0.34,
+            vram_used_mb: 1024.2,
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.cpu_pct = Some(12.4);
+        b.ram_pct = 45.1;
+        b.gpu_pct = Some(8.4);
+        b.net_down_mb_s = 1.21;
+        b.vram_used_mb = 1024.4;
+        assert_eq!(a.display_signature(), b.display_signature());
+        assert_eq!(a.collapsed_peek_signature(), b.collapsed_peek_signature());
+
+        b.cpu_pct = Some(13.0);
+        assert_ne!(a.display_signature(), b.display_signature());
+        assert_ne!(a.collapsed_peek_signature(), b.collapsed_peek_signature());
+
+        a.top_processes.push(ProcessStat {
+            name: "app.exe".into(),
+            cpu_pct: 4.2,
+            ram_mb: 250.0,
+        });
+        assert_ne!(a.display_signature(), b.display_signature());
     }
 
     #[test]
@@ -667,8 +906,15 @@ mod tests {
         let snap1 = svc.snapshot();
         assert!(snap1.active);
         assert!(snap1.top_processes.is_empty());
+        assert_eq!(svc.process_snapshot_calls(), 0);
+
+        // CollapsedPeek2000Ms keeps process sampling disabled and skips CreateToolhelp32Snapshot
+        svc.set_cadence(TelemetryCadence::CollapsedPeek2000Ms);
+        svc.set_include_processes(false);
+        assert_eq!(svc.process_snapshot_calls(), 0);
 
         // Enable process sampling -> wakes & populates top_processes (<= 3) + cpu_history
+        svc.set_cadence(TelemetryCadence::Active1000Ms);
         svc.set_include_processes(true);
         std::thread::sleep(Duration::from_millis(1200));
         let snap2 = svc.snapshot();
@@ -676,5 +922,13 @@ mod tests {
         assert!(snap2.top_processes.len() <= 3);
         assert!(snap2.cpu_history_len >= 1);
         assert!(snap2.cpu_history_len <= CPU_HISTORY_CAP);
+        let calls_after_enable = svc.process_snapshot_calls();
+        assert!(calls_after_enable >= 1);
+
+        // Disabling process sampling stops further CreateToolhelp32Snapshot calls
+        svc.set_include_processes(false);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(svc.process_snapshot_calls(), calls_after_enable);
+        assert!(svc.snapshot().top_processes.is_empty());
     }
 }

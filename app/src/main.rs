@@ -160,18 +160,23 @@ fn apply_passthrough(
     changed
 }
 
+const BACKDROP_POLL_INTERVAL_MS: u32 = 500;
+
 fn run_passthrough_watchdog(
     win: &mut OverlayWindow,
     sm: &mut StateMachine,
     cfg: &AppConfig,
     logger: &mut HitboxDebugLogger,
 ) -> bool {
-    let is_collapsed_or_dismissing = matches!(
+    if win.is_passthrough() || win.has_pending_hover_hysteresis() {
+        return false;
+    }
+    let is_settled_collapsed = matches!(
         sm.state,
-        IslandState::Collapsed | IslandState::AutoHidden | IslandState::Dismissing
-    );
+        IslandState::Collapsed | IslandState::AutoHidden
+    ) && !sm.springs.is_active();
     let force_strip = sm.is_fullscreen_slim_strip(cfg);
-    if win.ensure_collapsed_passthrough_watchdog(is_collapsed_or_dismissing, force_strip) {
+    if win.ensure_collapsed_passthrough_watchdog(is_settled_collapsed, force_strip) {
         if sm.pointer_inside {
             sm.pointer_inside = false;
             sm.pressed = false;
@@ -182,6 +187,188 @@ fn run_passthrough_watchdog(
     } else {
         false
     }
+}
+
+#[inline]
+fn fnv_u64(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+#[inline]
+fn fnv_str(h: &mut u64, s: &str) {
+    fnv_u64(h, &(s.len() as u64).to_le_bytes());
+    fnv_u64(h, s.as_bytes());
+}
+
+#[inline]
+fn fnv_opt_round_f32(h: &mut u64, v: Option<f32>) {
+    match v.filter(|x| x.is_finite()) {
+        Some(x) => {
+            fnv_u64(h, &[1]);
+            fnv_u64(h, &(x.round() as i32).to_le_bytes());
+        }
+        None => fnv_u64(h, &[0]),
+    }
+}
+
+fn compute_view_signature(sm: &StateMachine, cfg: &AppConfig, vm: &RenderViewModel) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let state_tag: u8 = match sm.state {
+        IslandState::AutoHidden => 0,
+        IslandState::Collapsed => 1,
+        IslandState::Peek => 2,
+        IslandState::Expanded(t) => 10 + t as u8,
+        IslandState::Dismissing => 3,
+    };
+    fnv_u64(
+        &mut h,
+        &[
+            state_tag,
+            sm.active_tab as u8,
+            u8::from(sm.pressed),
+            u8::from(sm.fullscreen_active),
+            u8::from(sm.battery_saver),
+            cfg.mode as u8,
+            cfg.theme as u8,
+            u8::from(cfg.pill_telemetry_peek),
+            u8::from(cfg.perf_overlay),
+            u8::from(cfg.clock_24h),
+            u8::from(cfg.effects.backdrop_blur),
+            u8::from(cfg.effects.ambient_album_glow),
+            u8::from(cfg.effects.audio_visualizer),
+            u8::from(cfg.effects.confetti_burst),
+            u8::from(cfg.effects.edge_refraction_highlight),
+            u8::from(cfg.effects.spring_morph),
+        ],
+    );
+    fnv_u64(
+        &mut h,
+        &[sm.hovered_stat_card.map(|v| v as u8 + 1).unwrap_or(0)],
+    );
+    fnv_u64(
+        &mut h,
+        &((sm.target_backdrop_luma * 250.0).round() as i32).to_le_bytes(),
+    );
+    for c in sm.ambient_rgb {
+        fnv_u64(&mut h, &[(c.clamp(0.0, 1.0) * 255.0).round() as u8]);
+    }
+    match &sm.activity {
+        ActivityBadge::None => fnv_u64(&mut h, &[0]),
+        ActivityBadge::Playing { title } => {
+            fnv_u64(&mut h, &[1]);
+            fnv_str(&mut h, title);
+        }
+        ActivityBadge::Timer { remaining_secs } => {
+            fnv_u64(&mut h, &[2]);
+            fnv_u64(&mut h, &remaining_secs.to_le_bytes());
+        }
+        ActivityBadge::MicMuted => fnv_u64(&mut h, &[3]),
+        ActivityBadge::FileShareActive { count } => {
+            fnv_u64(&mut h, &[4]);
+            fnv_u64(&mut h, &(*count as u64).to_le_bytes());
+        }
+    }
+
+    fnv_u64(
+        &mut h,
+        &[u8::from(vm.media.active), u8::from(vm.media.playing)],
+    );
+    fnv_str(&mut h, &vm.media.title);
+    fnv_str(&mut h, &vm.media.artist);
+    fnv_str(&mut h, &vm.media.album);
+    fnv_u64(&mut h, &vm.media.thumbnail_version.to_le_bytes());
+    fnv_str(&mut h, &vm.media.current_lyric);
+    fnv_str(&mut h, &vm.media.next_lyric);
+    if matches!(sm.state, IslandState::Expanded(TabId::NowPlaying)) {
+        fnv_u64(&mut h, &(vm.media.position_secs.round() as i64).to_le_bytes());
+        fnv_u64(&mut h, &(vm.media.duration_secs.round() as i64).to_le_bytes());
+    }
+
+    fnv_u64(
+        &mut h,
+        &((vm.controls.volume * 100.0).round() as i32).to_le_bytes(),
+    );
+    fnv_u64(
+        &mut h,
+        &((vm.controls.brightness * 100.0).round() as i32).to_le_bytes(),
+    );
+    fnv_u64(
+        &mut h,
+        &[
+            u8::from(vm.controls.muted),
+            u8::from(vm.controls.mic_muted),
+            vm.controls.wifi_on.map(|b| u8::from(b) + 1).unwrap_or(0),
+            vm.controls.bluetooth_on.map(|b| u8::from(b) + 1).unwrap_or(0),
+        ],
+    );
+
+    fnv_u64(&mut h, &(vm.clipboard.items.len() as u64).to_le_bytes());
+    for item in &vm.clipboard.items {
+        fnv_str(&mut h, &item.preview);
+        fnv_u64(&mut h, &[u8::from(item.is_image), u8::from(item.pinned)]);
+    }
+
+    fnv_u64(&mut h, &(vm.fileshelf.file_names.len() as u64).to_le_bytes());
+    for name in &vm.fileshelf.file_names {
+        fnv_str(&mut h, name);
+    }
+    fnv_str(&mut h, &vm.fileshelf.share_url);
+    fnv_u64(&mut h, &vm.fileshelf.remaining_secs.to_le_bytes());
+
+    fnv_str(&mut h, &vm.widgets.time_str);
+    fnv_str(&mut h, &vm.widgets.date_str);
+    fnv_str(&mut h, &vm.widgets.weather_summary);
+    fnv_str(&mut h, &vm.widgets.weather_temp);
+    fnv_str(&mut h, &vm.widgets.next_event);
+    fnv_u64(
+        &mut h,
+        &vm.widgets.active_timer_secs.unwrap_or(u64::MAX).to_le_bytes(),
+    );
+    fnv_str(&mut h, &vm.widgets.active_timer_label);
+
+    fnv_u64(&mut h, &[u8::from(vm.gamestrip.active)]);
+    let widgets_visible = matches!(sm.state, IslandState::Expanded(TabId::Widgets));
+    if widgets_visible || vm.gamestrip.active {
+        fnv_str(&mut h, &vm.gamestrip.fps_text);
+        fnv_opt_round_f32(&mut h, vm.gamestrip.cpu_pct);
+        fnv_u64(&mut h, &(vm.gamestrip.ram_pct.round() as i32).to_le_bytes());
+        fnv_u64(
+            &mut h,
+            &((vm.gamestrip.ram_used_gb * 10.0).round() as i64).to_le_bytes(),
+        );
+        fnv_opt_round_f32(&mut h, vm.gamestrip.gpu_pct);
+        fnv_u64(
+            &mut h,
+            &(vm.gamestrip.vram_used_mb.round() as i32).to_le_bytes(),
+        );
+        fnv_opt_round_f32(&mut h, vm.gamestrip.cpu_temp_c);
+        fnv_opt_round_f32(&mut h, vm.gamestrip.gpu_temp_c);
+        fnv_u64(
+            &mut h,
+            &((vm.gamestrip.net_down_mb_s * 10.0).round() as i64).to_le_bytes(),
+        );
+        fnv_u64(
+            &mut h,
+            &((vm.gamestrip.net_up_mb_s * 10.0).round() as i64).to_le_bytes(),
+        );
+        fnv_u64(&mut h, &(vm.gamestrip.cpu_history_len as u64).to_le_bytes());
+        if sm.hovered_stat_card.is_some() {
+            fnv_u64(&mut h, &(vm.gamestrip.top_processes.len() as u64).to_le_bytes());
+            for p in &vm.gamestrip.top_processes {
+                fnv_str(&mut h, &p.name);
+                fnv_u64(&mut h, &((p.cpu_pct * 10.0).round() as i32).to_le_bytes());
+                fnv_u64(&mut h, &(p.ram_mb.round() as i32).to_le_bytes());
+            }
+        }
+    } else if cfg.pill_telemetry_peek {
+        fnv_opt_round_f32(&mut h, vm.gamestrip.cpu_pct);
+        fnv_u64(&mut h, &(vm.gamestrip.ram_pct.round() as i32).to_le_bytes());
+        fnv_opt_round_f32(&mut h, vm.gamestrip.gpu_pct);
+    }
+    h
 }
 
 fn load_or_default_config() -> AppConfig {
@@ -897,6 +1084,10 @@ fn main() {
 
     let startup_lay = IslandLayout::compute(&sm, cfg.mode, &mut renderer.scratch.layout_scratch);
     win.set_hit_pill(&startup_lay);
+    let startup_collapsed_settled =
+        matches!(sm.state, IslandState::Collapsed | IslandState::AutoHidden)
+            && !sm.springs.is_active();
+    win.update_top_strip_limit(startup_collapsed_settled, &startup_lay);
     let mut last_layout: Option<IslandLayout> = Some(startup_lay);
     hitbox_logger.log_transition(&win, win.is_passthrough());
 
@@ -957,6 +1148,7 @@ fn main() {
     let mut animating = false;
     let mut was_animating = false;
     let mut last_backdrop_poll = Instant::now();
+    let mut last_rendered_sig = compute_view_signature(&sm, &cfg, &vm);
     let mut active_slider: Option<(HitAction, RectF)> = None;
 
     loop {
@@ -994,15 +1186,8 @@ fn main() {
             }
         }
 
-        let uses_live_glass = matches!(
-            cfg.theme,
-            ThemeVariant::LiquidGlass | ThemeVariant::FrostedGraphite | ThemeVariant::Light
-        );
-        let backdrop_poll_on = uses_live_glass
-            && !sm.springs.is_active()
-            && !matches!(sm.state, IslandState::AutoHidden)
-            && !sm.should_pause_rendering(&cfg);
-        win.set_backdrop_poll(backdrop_poll_on, DEFAULT_BACKDROP_POLL_MS);
+        let backdrop_poll_on = sm.needs_backdrop_polling(&cfg);
+        win.set_backdrop_poll(backdrop_poll_on, BACKDROP_POLL_INTERVAL_MS);
 
         if !animating && !needs_redraw {
             match args.smoke_ms {
@@ -1028,6 +1213,7 @@ fn main() {
 
         win.drain_events(&mut events);
         let mut quit = false;
+        let mut worker_wake_pending = false;
         for ev in events.drain(..) {
             match ev {
                 PlatformEvent::Quit => {
@@ -1273,11 +1459,8 @@ fn main() {
                     needs_redraw = true;
                 }
                 PlatformEvent::BackdropPollTimer => {
-                    if uses_live_glass
-                        && !sm.springs.is_active()
-                        && !matches!(sm.state, IslandState::AutoHidden)
-                        && !sm.should_pause_rendering(&cfg)
-                        && last_backdrop_poll.elapsed() >= Duration::from_millis(200)
+                    if sm.needs_backdrop_polling(&cfg)
+                        && last_backdrop_poll.elapsed() >= Duration::from_millis(450)
                     {
                         last_backdrop_poll = Instant::now();
                         let (wx, wy) = win.window_origin_on_monitor_px();
@@ -1296,6 +1479,10 @@ fn main() {
                     let _ = renderer.resize(w, h, d, cfg.monitor_index);
                     if let Some(ref lay) = last_layout {
                         win.set_hit_pill(lay);
+                        let is_collapsed_settled =
+                            matches!(sm.state, IslandState::Collapsed | IslandState::AutoHidden)
+                                && !sm.springs.is_active();
+                        win.update_top_strip_limit(is_collapsed_settled, lay);
                     }
                     needs_redraw = true;
                 }
@@ -1304,7 +1491,9 @@ fn main() {
                     sm.handle(UiEvent::BatterySaverChanged(bs), &cfg, &mut cmds);
                     needs_redraw = true;
                 }
-                PlatformEvent::ForegroundChanged => {
+                PlatformEvent::ForegroundChanged | PlatformEvent::ShowDesktopOrForeground => {
+                    let prev_fs = sm.fullscreen_active;
+                    let is_show_desktop = matches!(ev, PlatformEvent::ShowDesktopOrForeground);
                     let fs = is_fullscreen_app_active(win.hwnd());
                     sm.handle(UiEvent::FullscreenChanged(fs), &cfg, &mut cmds);
                     let force_strip = sm.is_fullscreen_slim_strip(&cfg);
@@ -1318,7 +1507,9 @@ fn main() {
                     {
                         telemetry = Some(TelemetryService::start(Arc::clone(&wake_cb)));
                     }
-                    needs_redraw = true;
+                    if fs != prev_fs || is_show_desktop {
+                        needs_redraw = true;
+                    }
                 }
                 PlatformEvent::ClipboardUpdated => {
                     if clipboard.capture_from_system(win.hwnd(), cfg.ignore_password_managers) {
@@ -1395,8 +1586,11 @@ fn main() {
                     controls.send_cmd(ControlsCmd::ToggleMicMute);
                     needs_redraw = true;
                 }
-                PlatformEvent::Hotkey(_) | PlatformEvent::WorkerWake => {
+                PlatformEvent::Hotkey(_) => {
                     needs_redraw = true;
+                }
+                PlatformEvent::WorkerWake => {
+                    worker_wake_pending = true;
                 }
             }
 
@@ -1452,7 +1646,7 @@ fn main() {
             telemetry = Some(TelemetryService::start(Arc::clone(&wake_cb)));
         }
         if let Some(ref t) = telemetry {
-            t.set_include_processes(widgets_visible);
+            t.set_include_processes(widgets_visible && sm.hovered_stat_card.is_some());
             let cadence = if args.telemetry_report.is_some()
                 || widgets_visible
                 || slim_strip_active
@@ -1460,8 +1654,8 @@ fn main() {
                 TelemetryCadence::Active1000Ms
             } else if sm.should_pause_rendering(&cfg) {
                 TelemetryCadence::Paused
-            } else if cfg.pill_telemetry_peek {
-                TelemetryCadence::Idle3000Ms
+            } else if cfg.pill_telemetry_peek && !matches!(sm.state, IslandState::AutoHidden) {
+                TelemetryCadence::CollapsedPeek2000Ms
             } else {
                 TelemetryCadence::Paused
             };
@@ -1474,7 +1668,8 @@ fn main() {
         animating = still_anim;
         was_animating = still_anim;
 
-        if needs_redraw || animating || settled_this_tick {
+        let mut vm_synced = false;
+        if !needs_redraw && !animating && !settled_this_tick && worker_wake_pending {
             sync_view_model(
                 &mut sm,
                 &cfg,
@@ -1489,6 +1684,29 @@ fn main() {
                     controls: &controls,
                 },
             );
+            vm_synced = true;
+            if compute_view_signature(&sm, &cfg, &vm) != last_rendered_sig {
+                needs_redraw = true;
+            }
+        }
+
+        if needs_redraw || animating || settled_this_tick {
+            if !vm_synced {
+                sync_view_model(
+                    &mut sm,
+                    &cfg,
+                    &mut vm,
+                    FeatureHub {
+                        media: media.as_ref(),
+                        clipboard: &clipboard,
+                        fileshelf: &fileshelf,
+                        timers: &timers,
+                        widgets: &widgets,
+                        gamestrip: telemetry.as_ref(),
+                        controls: &controls,
+                    },
+                );
+            }
 
             if !sm.should_pause_rendering(&cfg) {
                 let t0 = Instant::now();
@@ -1519,11 +1737,19 @@ fn main() {
                 win.set_hit_pill(&lay);
                 last_layout = Some(lay);
             }
+            last_rendered_sig = compute_view_signature(&sm, &cfg, &vm);
             needs_redraw = false;
 
             if animating {
                 win.dwm_flush();
             }
+        }
+
+        let is_collapsed_settled =
+            matches!(sm.state, IslandState::Collapsed | IslandState::AutoHidden)
+                && !sm.springs.is_active();
+        if let Some(ref lay) = last_layout {
+            win.update_top_strip_limit(is_collapsed_settled, lay);
         }
 
         run_passthrough_watchdog(&mut win, &mut sm, &cfg, &mut hitbox_logger);

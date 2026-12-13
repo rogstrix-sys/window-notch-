@@ -84,14 +84,14 @@ float4 PS_BlurV(VSOut inp) : SV_TARGET {
 }
 
 float4 PS_SampleLuma(VSOut inp) : SV_TARGET {
-    // Sample top-center region behind notch/island with 2x2 box taps for smooth perceptual luminance.
-    float2 base_uv = float2(0.15 + inp.uv.x * 0.70, 0.02 + inp.uv.y * 0.45);
-    float2 dx = float2(0.035, 0.0);
-    float2 dy = float2(0.0, 0.045);
-    float4 c = texInput.SampleLevel(sampLinear, clamp(base_uv - dx - dy, 0.005, 0.995), 0)
-             + texInput.SampleLevel(sampLinear, clamp(base_uv + dx - dy, 0.005, 0.995), 0)
-             + texInput.SampleLevel(sampLinear, clamp(base_uv - dx + dy, 0.005, 0.995), 0)
-             + texInput.SampleLevel(sampLinear, clamp(base_uv + dx + dy, 0.005, 0.995), 0);
+    // Sample active pill/island UV bounds (island_rect = u0, v0, u_span, v_span) with 2x2 box taps.
+    float2 base_uv = island_rect.xy + inp.uv * island_rect.zw;
+    float2 dx = float2(max(island_rect.z * 0.08, 0.004), 0.0);
+    float2 dy = float2(0.0, max(island_rect.w * 0.12, 0.004));
+    float4 c = texInput.SampleLevel(sampLinear, clamp(base_uv - dx - dy, 0.002, 0.998), 0)
+             + texInput.SampleLevel(sampLinear, clamp(base_uv + dx - dy, 0.002, 0.998), 0)
+             + texInput.SampleLevel(sampLinear, clamp(base_uv - dx + dy, 0.002, 0.998), 0)
+             + texInput.SampleLevel(sampLinear, clamp(base_uv + dx + dy, 0.002, 0.998), 0);
     return c * 0.25;
 }
 
@@ -243,10 +243,12 @@ struct GlassConstantBuffer {
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(34);
 /// Hold duration that freezes backdrop capture while an expand/collapse transition is active.
 const TRANSITION_HOLD_DURATION: Duration = Duration::from_millis(45);
-/// Minimum interval between perceptual luminance samples (4-5 Hz, >= 200ms).
-const LUMA_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
-const LUMA_TEX_W: u32 = 8;
+/// Minimum interval between perceptual luminance samples (<= 2 Hz, >= 500ms).
+const LUMA_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+const LUMA_TEX_W: u32 = 4;
 const LUMA_TEX_H: u32 = 4;
+/// Extra margin (in physical px) around active pill bounds for blur/refraction edge samples.
+const PILL_CROP_MARGIN_PX: i32 = 24;
 
 #[inline]
 pub fn perceptual_luma_u8(b: u8, g: u8, r: u8) -> f32 {
@@ -387,7 +389,7 @@ pub struct LiquidGlassPipeline {
     blur_w: u32,
     blur_h: u32,
 
-    // Pre-allocated 8x4 GPU downsample + non-blocking staging readback for 4-5 Hz luma sampling
+    // Pre-allocated 4x4 GPU downsample + non-blocking staging readback for <= 2 Hz luma sampling
     luma_rt_tex: ID3D11Texture2D,
     luma_rtv: ID3D11RenderTargetView,
     luma_staging_tex: ID3D11Texture2D,
@@ -401,7 +403,10 @@ pub struct LiquidGlassPipeline {
     dirty_rects: Vec<RECT>,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     has_live_backdrop: bool,
-    last_frame_hash: u64,
+    active_pill_px: RECT,
+    captured_bounds_px: RECT,
+    stale_outer_region: bool,
+    need_expand_refresh: bool,
     last_capture_at: Option<Instant>,
     transition_hold_until: Option<Instant>,
 }
@@ -517,11 +522,40 @@ impl LiquidGlassPipeline {
                 dirty_rects: Vec::with_capacity(32),
                 move_rects: Vec::with_capacity(16),
                 has_live_backdrop: false,
-                last_frame_hash: 0,
+                active_pill_px: default_collapsed_pill_px(width_px, height_px),
+                captured_bounds_px: RECT::default(),
+                stale_outer_region: false,
+                need_expand_refresh: false,
                 last_capture_at: None,
                 transition_hold_until: None,
             })
         }
+    }
+
+    /// Updates the current active pill/island bounds in host-local physical pixels so
+    /// DXGI dirty-rect intersection and `CopySubresourceRegion` target only the active pill.
+    pub fn set_active_pill_bounds(
+        &mut self,
+        rect_dip: RectF,
+        notch_mode: bool,
+        expand_t: f32,
+        dpi: f32,
+    ) {
+        let next = compute_active_pill_local_px(
+            rect_dip,
+            notch_mode,
+            expand_t,
+            dpi,
+            self.width_px,
+            self.height_px,
+        );
+        if self.has_live_backdrop
+            && self.stale_outer_region
+            && !rect_contains(self.captured_bounds_px, next)
+        {
+            self.need_expand_refresh = true;
+        }
+        self.active_pill_px = next;
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32, monitor_index: usize) {
@@ -549,7 +583,10 @@ impl LiquidGlassPipeline {
             self.blur_w = bw;
             self.blur_h = bh;
             self.has_live_backdrop = false;
-            self.last_frame_hash = 0;
+            self.active_pill_px = default_collapsed_pill_px(self.width_px, self.height_px);
+            self.captured_bounds_px = RECT::default();
+            self.stale_outer_region = false;
+            self.need_expand_refresh = false;
             self.luma_copy_pending = false;
             self.luma_dirty = false;
         }
@@ -644,6 +681,24 @@ impl LiquidGlassPipeline {
         ) {
             return;
         }
+        let w_f = self.width_px.max(1) as f32;
+        let h_f = self.height_px.max(1) as f32;
+        let u0 = (self.active_pill_px.left as f32 / w_f).clamp(0.0, 0.99);
+        let v0 = (self.active_pill_px.top as f32 / h_f).clamp(0.0, 0.99);
+        let u_span = ((self.active_pill_px.right - self.active_pill_px.left).max(1) as f32 / w_f)
+            .clamp(0.01, 1.0 - u0);
+        let v_span = ((self.active_pill_px.bottom - self.active_pill_px.top).max(1) as f32 / h_f)
+            .clamp(0.01, 1.0 - v0);
+        self.write_cbuf(&GlassConstantBuffer {
+            island_rect: [u0, v0, u_span, v_span],
+            viewport_params: [0.0; 4],
+            optic_params: [0.0; 4],
+            tint_color: [0.0; 4],
+            rim_top: [0.0; 4],
+            rim_bot: [0.0; 4],
+            flags: [0.0; 4],
+        });
+
         let vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -659,6 +714,8 @@ impl LiquidGlassPipeline {
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         self.d3d_ctx.VSSetShader(&self.vs_quad, None);
         self.d3d_ctx.PSSetShader(&self.ps_luma, None);
+        self.d3d_ctx
+            .PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
         self.d3d_ctx
             .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         self.d3d_ctx
@@ -693,7 +750,8 @@ impl LiquidGlassPipeline {
 
     /// Polls DXGI Desktop Duplication with 0ms timeout, decoupled from animation frames
     /// and rate-limited to `<= 30Hz` (`>= 33ms` min interval) when settled.
-    /// Returns `true` only when the screen behind the notch actually changed (dirty rect intersection + hash).
+    /// Returns `true` only when `AccumulatedFrames > 0` and a dirty/move rect intersects
+    /// the current active pill screen bounds (zero copy, blur, or shader dispatches otherwise).
     pub fn update_backdrop_if_dirty(
         &mut self,
         win_x_on_mon: i32,
@@ -746,18 +804,29 @@ impl LiquidGlassPipeline {
             Err(_) => return false,
         }
 
-        let crop_rect = RECT {
-            left: win_x_on_mon.max(0),
-            top: win_y_on_mon.max(0),
+        // Static desktop or cursor-only update: ZERO copy, ZERO blur, ZERO shader dispatches.
+        if frame_info.AccumulatedFrames == 0 {
+            unsafe {
+                let _ = dupl.ReleaseFrame();
+            }
+            return false;
+        }
+
+        let pill_screen_rect = offset_rect(self.active_pill_px, win_x_on_mon, win_y_on_mon);
+        let host_screen_rect = RECT {
+            left: win_x_on_mon,
+            top: win_y_on_mon,
             right: win_x_on_mon + self.width_px as i32,
             bottom: win_y_on_mon + self.height_px as i32,
         };
 
-        let mut dirty = !self.has_live_backdrop;
+        let mut dirty = !self.has_live_backdrop || self.need_expand_refresh;
+        let mut outer_dirty = false;
         let mut copied = false;
-        let mut frame_hash = 0xcbf2_9ce4_8422_2325u64;
 
         unsafe {
+            let mut dirty_count = 0usize;
+            let mut move_count = 0usize;
             if frame_info.TotalMetadataBufferSize > 0 {
                 let mut req = 0u32;
                 let max_dirty = (frame_info.TotalMetadataBufferSize as usize)
@@ -770,13 +839,7 @@ impl LiquidGlassPipeline {
                     .GetFrameDirtyRects(byte_cap, self.dirty_rects.as_mut_ptr(), &mut req)
                     .is_ok()
                 {
-                    let count = (req as usize) / std::mem::size_of::<RECT>();
-                    for r in self.dirty_rects.iter().take(count) {
-                        if rects_intersect(*r, crop_rect) {
-                            dirty = true;
-                            frame_hash = hash_rect(frame_hash, *r);
-                        }
-                    }
+                    dirty_count = (req as usize) / std::mem::size_of::<RECT>();
                 }
 
                 let max_move = (frame_info.TotalMetadataBufferSize as usize)
@@ -792,29 +855,55 @@ impl LiquidGlassPipeline {
                     .GetFrameMoveRects(move_cap, self.move_rects.as_mut_ptr(), &mut mreq)
                     .is_ok()
                 {
-                    let mcount = (mreq as usize) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                    for m in self.move_rects.iter().take(mcount) {
-                        if rects_intersect(m.DestinationRect, crop_rect) {
-                            dirty = true;
-                            frame_hash = hash_rect(frame_hash, m.DestinationRect);
-                        }
-                    }
+                    move_count = (mreq as usize) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
                 }
-            } else if frame_info.AccumulatedFrames > 0 {
-                dirty = true;
             }
 
-            frame_hash ^= frame_info.LastPresentTime as u64;
+            let (pill_hit, outer_hit) = classify_backdrop_dirty(
+                frame_info.AccumulatedFrames,
+                self.has_live_backdrop,
+                self.need_expand_refresh,
+                pill_screen_rect,
+                host_screen_rect,
+                &self.dirty_rects[..dirty_count],
+                &self.move_rects[..move_count],
+            );
+            dirty |= pill_hit;
+            outer_dirty |= outer_hit;
 
-            if dirty && (frame_hash != self.last_frame_hash || !self.has_live_backdrop) {
+            if outer_dirty {
+                self.stale_outer_region = true;
+            }
+
+            if dirty {
+                let copy_local = if !self.has_live_backdrop {
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: self.width_px as i32,
+                        bottom: self.height_px as i32,
+                    }
+                } else {
+                    compute_pill_crop_local_px(self.active_pill_px, self.width_px, self.height_px)
+                };
                 if let Some(desktop_res) = res {
                     if let Ok(desktop_tex) = desktop_res.cast::<ID3D11Texture2D>() {
                         let mut ddesc = D3D11_TEXTURE2D_DESC::default();
                         desktop_tex.GetDesc(&mut ddesc);
-                        let src_l = crop_rect.left.clamp(0, ddesc.Width.saturating_sub(1) as i32) as u32;
-                        let src_t = crop_rect.top.clamp(0, ddesc.Height.saturating_sub(1) as i32) as u32;
-                        let copy_w = self.width_px.min(ddesc.Width.saturating_sub(src_l));
-                        let copy_h = self.height_px.min(ddesc.Height.saturating_sub(src_t));
+                        let src_l = (win_x_on_mon + copy_local.left)
+                            .clamp(0, ddesc.Width.saturating_sub(1) as i32)
+                            as u32;
+                        let src_t = (win_y_on_mon + copy_local.top)
+                            .clamp(0, ddesc.Height.saturating_sub(1) as i32)
+                            as u32;
+                        let req_w = (copy_local.right - copy_local.left).max(0) as u32;
+                        let req_h = (copy_local.bottom - copy_local.top).max(0) as u32;
+                        let copy_w = req_w
+                            .min(self.width_px.saturating_sub(copy_local.left.max(0) as u32))
+                            .min(ddesc.Width.saturating_sub(src_l));
+                        let copy_h = req_h
+                            .min(self.height_px.saturating_sub(copy_local.top.max(0) as u32))
+                            .min(ddesc.Height.saturating_sub(src_t));
                         if copy_w > 0 && copy_h > 0 {
                             let src_box = D3D11_BOX {
                                 left: src_l,
@@ -824,19 +913,25 @@ impl LiquidGlassPipeline {
                                 bottom: src_t + copy_h,
                                 back: 1,
                             };
+                            let dst_x = copy_local.left.max(0) as u32;
+                            let dst_y = copy_local.top.max(0) as u32;
                             let dst_res: ID3D11Resource = self.crop_tex.clone().into();
                             let src_res: ID3D11Resource = desktop_tex.into();
                             self.d3d_ctx.CopySubresourceRegion(
                                 &dst_res,
                                 0,
-                                0,
-                                0,
+                                dst_x,
+                                dst_y,
                                 0,
                                 &src_res,
                                 0,
                                 Some(&src_box),
                             );
-                            self.last_frame_hash = frame_hash;
+                            if !self.has_live_backdrop {
+                                self.stale_outer_region = false;
+                            }
+                            self.captured_bounds_px = copy_local;
+                            self.need_expand_refresh = false;
                             self.has_live_backdrop = true;
                             copied = true;
                         }
@@ -853,9 +948,6 @@ impl LiquidGlassPipeline {
                 self.schedule_luma_sample_if_due(now);
             }
             return true;
-        }
-        unsafe {
-            self.schedule_luma_sample_if_due(now);
         }
         false
     }
@@ -1206,17 +1298,120 @@ unsafe fn create_luma_targets(
 }
 
 #[inline]
+fn default_collapsed_pill_px(width_px: u32, height_px: u32) -> RECT {
+    let w = width_px.max(1) as i32;
+    let h = height_px.max(1) as i32;
+    let pill_w = ((w as f32) * (256.0 / 640.0)).round() as i32;
+    let pill_h = ((h as f32) * (48.0 / 380.0)).round() as i32;
+    let left = ((w - pill_w) / 2).max(0);
+    RECT {
+        left,
+        top: 0,
+        right: (left + pill_w).min(w),
+        bottom: pill_h.clamp(1, h),
+    }
+}
+
+#[inline]
+fn compute_active_pill_local_px(
+    rect_dip: RectF,
+    notch_mode: bool,
+    expand_t: f32,
+    dpi: f32,
+    host_w_px: u32,
+    host_h_px: u32,
+) -> RECT {
+    let scale = (dpi / 96.0).max(0.5);
+    let ear_pad = if notch_mode {
+        (10.0 * (1.0 - 0.15 * expand_t.clamp(0.0, 1.0)) * 1.15 * scale).ceil() as i32
+    } else {
+        0
+    };
+    let pad = (4.0 * scale).ceil() as i32;
+    let w_max = host_w_px.max(1) as i32;
+    let h_max = host_h_px.max(1) as i32;
+    let left = ((rect_dip.x * scale).floor() as i32 - ear_pad - pad).clamp(0, w_max - 1);
+    let top = ((rect_dip.y * scale).floor() as i32 - pad).clamp(0, h_max - 1);
+    let right = (((rect_dip.x + rect_dip.w) * scale).ceil() as i32 + ear_pad + pad)
+        .clamp(left + 1, w_max);
+    let bottom = (((rect_dip.y + rect_dip.h) * scale).ceil() as i32 + pad).clamp(top + 1, h_max);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[inline]
+fn compute_pill_crop_local_px(pill_local: RECT, host_w_px: u32, host_h_px: u32) -> RECT {
+    let w_max = host_w_px.max(1) as i32;
+    let h_max = host_h_px.max(1) as i32;
+    let left = (pill_local.left - PILL_CROP_MARGIN_PX).clamp(0, w_max - 1);
+    let top = (pill_local.top - PILL_CROP_MARGIN_PX).clamp(0, h_max - 1);
+    let right = (pill_local.right + PILL_CROP_MARGIN_PX).clamp(left + 1, w_max);
+    let bottom = (pill_local.bottom + PILL_CROP_MARGIN_PX).clamp(top + 1, h_max);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[inline]
+fn offset_rect(r: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
+#[inline]
+fn rect_contains(outer: RECT, inner: RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
+#[inline]
 fn rects_intersect(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
 #[inline]
-fn hash_rect(mut h: u64, r: RECT) -> u64 {
-    for v in [r.left, r.top, r.right, r.bottom] {
-        h ^= v as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
+fn classify_backdrop_dirty(
+    accumulated_frames: u32,
+    has_live_backdrop: bool,
+    need_expand_refresh: bool,
+    pill_screen_rect: RECT,
+    host_screen_rect: RECT,
+    dirty_rects: &[RECT],
+    move_rects: &[DXGI_OUTDUPL_MOVE_RECT],
+) -> (bool, bool) {
+    if accumulated_frames == 0 {
+        return (false, false);
     }
-    h
+    let mut pill_hit = !has_live_backdrop || need_expand_refresh;
+    let mut outer_hit = false;
+    for &r in dirty_rects {
+        if rects_intersect(r, pill_screen_rect) {
+            pill_hit = true;
+        } else if rects_intersect(r, host_screen_rect) {
+            outer_hit = true;
+        }
+    }
+    for m in move_rects {
+        if rects_intersect(m.DestinationRect, pill_screen_rect) {
+            pill_hit = true;
+        } else if rects_intersect(m.DestinationRect, host_screen_rect) {
+            outer_hit = true;
+        }
+    }
+    (pill_hit, outer_hit)
 }
 
 #[allow(dead_code)]
@@ -1261,7 +1456,8 @@ mod tests {
     }
 
     #[test]
-    fn luma_sampling_throttles_to_4_5_hz() {
+    fn luma_sampling_throttles_to_2_hz_with_4x4_target() {
+        assert_eq!((LUMA_TEX_W, LUMA_TEX_H), (4, 4));
         let t0 = Instant::now();
         assert!(should_sample_luma(true, true, false, t0, None));
         assert!(!should_sample_luma(true, false, false, t0, None));
@@ -1270,16 +1466,88 @@ mod tests {
             true,
             true,
             false,
-            t0 + Duration::from_millis(120),
+            t0 + Duration::from_millis(450),
             Some(t0)
         ));
         assert!(should_sample_luma(
             true,
             true,
             false,
-            t0 + Duration::from_millis(205),
+            t0 + Duration::from_millis(505),
             Some(t0)
         ));
+    }
+
+    #[test]
+    fn dirty_rect_check_ignores_zero_accumulated_and_unrelated_host_activity() {
+        let host = RECT {
+            left: 640,
+            top: 0,
+            right: 1440,
+            bottom: 475,
+        };
+        let pill = RECT {
+            left: 800,
+            top: 0,
+            right: 1120,
+            bottom: 60,
+        };
+        // AccumulatedFrames == 0 is NEVER dirty, even with intersecting rects or cold start
+        assert_eq!(
+            classify_backdrop_dirty(0, false, false, pill, host, &[pill], &[]),
+            (false, false)
+        );
+        assert_eq!(
+            classify_backdrop_dirty(0, true, false, pill, host, &[pill], &[]),
+            (false, false)
+        );
+
+        // Unrelated activity in lower half of 640x380 host buffer must NOT mark collapsed pill dirty
+        let lower_host_update = RECT {
+            left: 700,
+            top: 120,
+            right: 1200,
+            bottom: 400,
+        };
+        assert_eq!(
+            classify_backdrop_dirty(1, true, false, pill, host, &[lower_host_update], &[]),
+            (false, true)
+        );
+        assert_eq!(
+            classify_backdrop_dirty(1, true, false, pill, host, &[], &[]),
+            (false, false)
+        );
+
+        // Intersecting dirty or move rect marks pill dirty
+        let hit = RECT {
+            left: 900,
+            top: 20,
+            right: 1000,
+            bottom: 80,
+        };
+        assert_eq!(
+            classify_backdrop_dirty(1, true, false, pill, host, &[hit], &[]),
+            (true, false)
+        );
+        let move_hit = DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: Default::default(),
+            DestinationRect: hit,
+        };
+        assert_eq!(
+            classify_backdrop_dirty(1, true, false, pill, host, &[], &[move_hit]),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn pill_crop_tightens_around_active_bounds() {
+        let pill_dip = RectF::new(212.0, 0.0, 216.0, 34.0);
+        let active = compute_active_pill_local_px(pill_dip, true, 0.0, 120.0, 800, 475);
+        assert!(active.right - active.left < 320);
+        assert!(active.bottom < 60);
+        let crop = compute_pill_crop_local_px(active, 800, 475);
+        assert!(crop.right - crop.left < 380);
+        assert!(crop.bottom < 90);
     }
 
     #[test]

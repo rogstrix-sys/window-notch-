@@ -83,6 +83,8 @@ impl Default for EffectsConfig {
     }
 }
 
+pub const COLLAPSED_TELEMETRY_PEEK_MS: u64 = 2000;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -176,6 +178,14 @@ impl AppConfig {
         };
         self.set_fullscreen_strip_mode(next);
         next
+    }
+
+    pub const fn collapsed_peek_interval_ms(&self) -> Option<u64> {
+        if self.pill_telemetry_peek {
+            Some(COLLAPSED_TELEMETRY_PEEK_MS)
+        } else {
+            None
+        }
     }
 }
 

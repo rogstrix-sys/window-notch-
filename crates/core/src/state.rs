@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, AppearanceMode, FullscreenStripMode};
+use crate::config::{AppConfig, AppearanceMode, FullscreenStripMode, ThemeVariant};
 use crate::particles::ParticlePool;
 use crate::spring::IslandSprings;
 
@@ -155,11 +155,31 @@ impl StateMachine {
     }
 
     pub fn is_visualizer_animating(&self, cfg: &AppConfig) -> bool {
+        let visible_eq = match self.state {
+            IslandState::AutoHidden => false,
+            IslandState::Expanded(tab) => {
+                tab == TabId::NowPlaying || self.springs.expand_t.value < 0.35
+            }
+            IslandState::Collapsed | IslandState::Peek | IslandState::Dismissing => true,
+        };
         cfg.effects.audio_visualizer
             && matches!(self.activity, ActivityBadge::Playing { .. })
+            && visible_eq
+            && !self.should_pause_rendering(cfg)
+            && !self.is_fullscreen_slim_strip(cfg)
+            && !(self.battery_saver && cfg.effects.reduce_motion_on_battery_saver)
+    }
+
+    /// Returns `true` when live desktop backdrop polling is needed for glass sampling.
+    pub fn needs_backdrop_polling(&self, cfg: &AppConfig) -> bool {
+        let uses_live_glass = matches!(
+            cfg.theme,
+            ThemeVariant::LiquidGlass | ThemeVariant::FrostedGraphite | ThemeVariant::Light
+        );
+        uses_live_glass
+            && !self.springs.is_active()
             && !matches!(self.state, IslandState::AutoHidden)
             && !self.should_pause_rendering(cfg)
-            && !(self.battery_saver && cfg.effects.reduce_motion_on_battery_saver)
     }
 
     pub fn should_pause_rendering(&self, cfg: &AppConfig) -> bool {
@@ -329,6 +349,14 @@ impl StateMachine {
     pub fn step(&mut self, dt: f32, cfg: &AppConfig) -> bool {
         let mut active = self.springs.step_all(dt);
         active |= self.particles.step(dt);
+        if !self.backdrop_luma.is_finite() || !self.target_backdrop_luma.is_finite() {
+            self.target_backdrop_luma = if self.target_backdrop_luma.is_finite() {
+                self.target_backdrop_luma.clamp(0.0, 1.0)
+            } else {
+                0.15
+            };
+            self.backdrop_luma = self.target_backdrop_luma;
+        }
         let luma_diff = self.target_backdrop_luma - self.backdrop_luma;
         if luma_diff.abs() <= 0.004 {
             self.backdrop_luma = self.target_backdrop_luma;
@@ -552,5 +580,61 @@ mod tests {
         assert_eq!(sm.state, IslandState::Dismissing);
         while sm.step(1.0 / 120.0, &cfg) {}
         assert_eq!(sm.state, IslandState::Collapsed);
+    }
+
+    #[test]
+    fn visualizer_and_backdrop_polling_pause_when_hidden_or_idle() {
+        let mut cfg = AppConfig {
+            theme: ThemeVariant::LiquidGlass,
+            ..Default::default()
+        };
+        let mut sm = StateMachine::new(&cfg);
+        let mut cmds = Vec::new();
+
+        // Settled idle with no media: step() returns false, visualizer off, backdrop poll on.
+        assert!(!sm.is_visualizer_animating(&cfg));
+        assert!(!sm.step(1.0 / 120.0, &cfg));
+        assert!(sm.needs_backdrop_polling(&cfg));
+
+        // Playing in collapsed/peek/NowPlaying animates, but pauses in non-media expanded tabs,
+        // AutoHidden, and fullscreen pause.
+        sm.activity = ActivityBadge::Playing {
+            title: "Song".to_string(),
+        };
+        assert!(sm.is_visualizer_animating(&cfg));
+
+        sm.handle(UiEvent::ForceExpand(TabId::Settings), &cfg, &mut cmds);
+        assert!(!sm.needs_backdrop_polling(&cfg)); // springs active
+        while sm.springs.is_active() {
+            let _ = sm.step(1.0 / 120.0, &cfg);
+        }
+        assert!(!sm.is_visualizer_animating(&cfg));
+        assert!(!sm.step(1.0 / 120.0, &cfg));
+        assert!(sm.needs_backdrop_polling(&cfg));
+
+        sm.handle(UiEvent::SelectTab(TabId::NowPlaying), &cfg, &mut cmds);
+        while sm.springs.is_active() {
+            let _ = sm.step(1.0 / 120.0, &cfg);
+        }
+        assert!(sm.is_visualizer_animating(&cfg));
+
+        sm.handle(UiEvent::CollapseNow, &cfg, &mut cmds);
+        while sm.springs.is_active() {
+            let _ = sm.step(1.0 / 120.0, &cfg);
+        }
+        sm.handle(UiEvent::FullscreenChanged(true), &cfg, &mut cmds);
+        assert!(!sm.is_visualizer_animating(&cfg));
+        assert!(!sm.needs_backdrop_polling(&cfg));
+        assert!(!sm.step(1.0 / 120.0, &cfg));
+
+        sm.handle(UiEvent::FullscreenChanged(false), &cfg, &mut cmds);
+        cfg.auto_hide_when_idle = true;
+        sm.handle(UiEvent::AutoHideElapsed, &cfg, &mut cmds);
+        while sm.springs.is_active() {
+            let _ = sm.step(1.0 / 120.0, &cfg);
+        }
+        assert!(!sm.is_visualizer_animating(&cfg));
+        assert!(!sm.needs_backdrop_polling(&cfg));
+        assert!(!sm.step(1.0 / 120.0, &cfg));
     }
 }

@@ -23,15 +23,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
-    ID2D1Effect, ID2D1Factory, ID2D1Factory1, ID2D1Image, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory, ID2D1Factory1, ID2D1Image,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_TYPE_FLOAT,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
@@ -352,6 +352,7 @@ pub struct GpuRenderer {
     fmt_tile_label: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
     album_bitmap: Option<ID2D1Bitmap1>,
+    album_brush: Option<ID2D1BitmapBrush>,
     album_bitmap_version: u64,
     synthetic_bg_bgr: Option<[u8; 3]>,
     pub scratch: FrameScratch,
@@ -714,6 +715,7 @@ impl GpuRenderer {
                 fmt_tile_label,
                 fmt_btn,
                 album_bitmap: None,
+                album_brush: None,
                 album_bitmap_version: 0,
                 synthetic_bg_bgr: None,
                 scratch: FrameScratch::new(),
@@ -767,6 +769,20 @@ impl GpuRenderer {
         updated
     }
 
+    pub fn poll_live_backdrop_for_bounds(
+        &mut self,
+        win_x: i32,
+        win_y: i32,
+        rect_dip: RectF,
+        notch_mode: bool,
+        expand_t: f32,
+        timeout_ms: u32,
+    ) -> bool {
+        self.glass
+            .set_active_pill_bounds(rect_dip, notch_mode, expand_t, self.dpi);
+        self.poll_live_backdrop(win_x, win_y, timeout_ms)
+    }
+
     pub fn seed_fallback_backdrop_if_empty(&mut self) {
         self.synthetic_bg_bgr = None;
         self.glass.seed_fallback_gradient_if_empty();
@@ -808,6 +824,7 @@ impl GpuRenderer {
         }
         self.album_bitmap_version = vm.media.thumbnail_version;
         self.album_bitmap = None;
+        self.album_brush = None;
         if let Some((w, h, ref bgra)) = vm.media.thumbnail_bgra {
             if w > 0 && h > 0 && bgra.len() >= (w as usize) * (h as usize) * 4 {
                 unsafe {
@@ -830,6 +847,19 @@ impl GpuRenderer {
                         w * 4,
                         &props,
                     ) {
+                        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        };
+                        let bprops = D2D1_BRUSH_PROPERTIES {
+                            opacity: 1.0,
+                            transform: IDENTITY_MATRIX,
+                        };
+                        self.album_brush = self
+                            .d2d_rt
+                            .CreateBitmapBrush(&bmp, Some(&brush_props), Some(&bprops))
+                            .ok();
                         self.album_bitmap = Some(bmp);
                     }
                 }
@@ -971,6 +1001,12 @@ impl GpuRenderer {
         } else {
             None
         };
+        if let Some(sr) = strip_rect {
+            self.glass.set_active_pill_bounds(sr, false, 0.0, self.dpi);
+        } else {
+            self.glass
+                .set_active_pill_bounds(r, lay.notch_mode, lay.expand_t, self.dpi);
+        }
 
         let rgb_u8 = [
             (sm.ambient_rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
@@ -2903,11 +2939,6 @@ impl GpuRenderer {
         let sz = bmp.GetSize();
         let sx = dest.w / sz.width.max(1.0);
         let sy = dest.h / sz.height.max(1.0);
-        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        };
         let xform = Matrix3x2 {
             M11: sx,
             M12: 0.0,
@@ -2915,6 +2946,18 @@ impl GpuRenderer {
             M22: sy,
             M31: dest.x,
             M32: dest.y,
+        };
+        let rr = d2d_rr(dest, radius);
+        if let Some(ref bbrush) = self.album_brush {
+            bbrush.SetTransform(&xform);
+            bbrush.SetOpacity(alpha);
+            self.d2d_rt.FillRoundedRectangle(&rr, bbrush);
+            return;
+        }
+        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         };
         let bprops = D2D1_BRUSH_PROPERTIES {
             opacity: alpha,
@@ -2924,7 +2967,6 @@ impl GpuRenderer {
             .d2d_rt
             .CreateBitmapBrush(bmp, Some(&brush_props), Some(&bprops))
         {
-            let rr = d2d_rr(dest, radius);
             self.d2d_rt.FillRoundedRectangle(&rr, &bbrush);
         }
     }
