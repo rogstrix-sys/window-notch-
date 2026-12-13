@@ -1,0 +1,1401 @@
+//! Win32 platform layer: non-activating topmost DComp window, native `WM_NCHITTEST` +
+//! `WM_SETCURSOR`, zero-alloc `WH_MOUSE_LL` hover sampling with 14ms hysteresis,
+//! event-driven `MsgWaitForMultipleObjectsEx` loop, DPI/multi-monitor, fullscreen/battery, and metrics.
+
+pub mod cursor_hover;
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
+use cursor_hover::{cached_arrow_cursor, handle_setcursor, monotonic_ms, HoverHysteresis};
+use islandrs_core::layout::{notch_ear_radius_dip, pill_hit_test_px, IslandLayout, RectF};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    BOOL, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetProcessTimes, SetEvent,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    MOD_WIN,
+};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, SHQueryUserNotificationState, Shell_NotifyIconW,
+    HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, KillTimer, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, GWL_STYLE,
+    GWLP_USERDATA, HHOOK, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, MA_NOACTIVATE,
+    MF_STRING, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLIPBOARDUPDATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP,
+};
+
+pub const WM_APP_HOVER_CHANGE: u32 = WM_APP + 1;
+pub const WM_APP_WAKE: u32 = WM_APP + 2;
+pub const WM_APP_TRAY: u32 = WM_APP + 3;
+pub const WM_APP_FOREGROUND: u32 = WM_APP + 4;
+
+pub const TIMER_HOVER_DWELL: usize = 1;
+pub const TIMER_AUTO_HIDE: usize = 2;
+pub const TIMER_BACKDROP_POLL: usize = 3;
+pub const TIMER_HOVER_HYSTERESIS: usize = 4;
+pub const DEFAULT_BACKDROP_POLL_MS: u32 = 220;
+
+static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Lock-free atomic pill bounds in screen physical pixels:
+/// `[left_bits, top_bits, right_bits, bottom_bits, radius_bits, notch_flag, ear_bits]`.
+static HIT_PILL: [AtomicU32; 7] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static HIT_INSIDE_RAW: AtomicBool = AtomicBool::new(false);
+static HOVER_HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
+static FORCE_PASS_THROUGH: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn compute_hit_pill_screen_px(
+    monitor: MonitorRect,
+    host_w_dip: f32,
+    rect_dip: RectF,
+    corner_radius_dip: f32,
+    notch_mode: bool,
+    ear_radius_dip: f32,
+) -> [u32; 7] {
+    let scale = monitor.scale();
+    let win_w_px = (host_w_dip * scale).round() as i32;
+    let win_x = (monitor.left + (monitor.width() - win_w_px) / 2) as f32;
+    let win_y = monitor.top as f32;
+    [
+        (win_x + rect_dip.x * scale).to_bits(),
+        (win_y + rect_dip.y * scale).to_bits(),
+        (win_x + (rect_dip.x + rect_dip.w) * scale).to_bits(),
+        (win_y + (rect_dip.y + rect_dip.h) * scale).to_bits(),
+        (corner_radius_dip * scale).to_bits(),
+        u32::from(notch_mode),
+        (ear_radius_dip * scale).to_bits(),
+    ]
+}
+
+#[inline]
+fn hit_pill_contains_screen_px(x_px: i32, y_px: i32) -> bool {
+    let left = f32::from_bits(HIT_PILL[0].load(Ordering::Relaxed));
+    let top = f32::from_bits(HIT_PILL[1].load(Ordering::Relaxed));
+    let right = f32::from_bits(HIT_PILL[2].load(Ordering::Relaxed));
+    let bottom = f32::from_bits(HIT_PILL[3].load(Ordering::Relaxed));
+    let radius = f32::from_bits(HIT_PILL[4].load(Ordering::Relaxed));
+    let notch = HIT_PILL[5].load(Ordering::Relaxed) != 0;
+    let ear = f32::from_bits(HIT_PILL[6].load(Ordering::Relaxed));
+    pill_hit_test_px(
+        x_px as f32 + 0.5,
+        y_px as f32 + 0.5,
+        left,
+        top,
+        right,
+        bottom,
+        radius,
+        notch,
+        ear,
+    )
+}
+
+unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && HOVER_HOOK_ENABLED.load(Ordering::Relaxed)
+        && !FORCE_PASS_THROUGH.load(Ordering::Relaxed)
+    {
+        let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let inside = hit_pill_contains_screen_px(ms.pt.x, ms.pt.y);
+        let prev = HIT_INSIDE_RAW.load(Ordering::Relaxed);
+        if inside != prev {
+            HIT_INSIDE_RAW.store(inside, Ordering::Relaxed);
+            let raw_hwnd = HOOK_HWND.load(Ordering::Relaxed);
+            if raw_hwnd != 0 {
+                let _ = PostMessageW(
+                    HWND(raw_hwnd as *mut core::ffi::c_void),
+                    WM_APP_HOVER_CHANGE,
+                    WPARAM(usize::from(inside)),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub dpi: u32,
+}
+
+impl MonitorRect {
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn scale(self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorRect> {
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<MonitorRect>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let r = mi.monitorInfo.rcMonitor;
+            list.push(MonitorRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+                dpi: dpi_x,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut list = Vec::with_capacity(4);
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM(&mut list as *mut _ as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push(MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            dpi: 96,
+        });
+    }
+    list
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuCommand {
+    ToggleIsland = 1001,
+    OpenSettings = 1002,
+    TogglePerfOverlay = 1003,
+    ToggleStartup = 1004,
+    Exit = 1005,
+    ToggleShape = 1006,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlatformEvent {
+    HoverChanged(bool),
+    MouseMove(f32, f32),
+    MouseDown(f32, f32),
+    MouseUp(f32, f32),
+    HoverDwellTimer,
+    AutoHideTimer,
+    BackdropPollTimer,
+    DpiOrDisplayChanged,
+    PowerStatusChanged,
+    ForegroundChanged,
+    ClipboardUpdated,
+    FilesDropped(Vec<PathBuf>),
+    TrayCommand(TrayMenuCommand),
+    Hotkey(i32),
+    WorkerWake,
+    Quit,
+}
+
+unsafe extern "system" fn fg_winevent_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let raw_hwnd = HOOK_HWND.load(Ordering::Relaxed);
+    if raw_hwnd != 0 {
+        let _ = PostMessageW(
+            HWND(raw_hwnd as *mut core::ffi::c_void),
+            WM_APP_FOREGROUND,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+#[derive(Default)]
+struct WindowShared {
+    events: Vec<PlatformEvent>,
+    scale: f32,
+    hover_hysteresis: HoverHysteresis,
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowShared;
+
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            if FORCE_PASS_THROUGH.load(Ordering::Relaxed) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if hit_pill_contains_screen_px(x_px, y_px) {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        WM_SETCURSOR => {
+            if let Some(res) = handle_setcursor(lparam) {
+                res
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_APP_HOVER_CHANGE => {
+            if !ptr.is_null() {
+                let raw_inside = wparam.0 != 0;
+                let now = monotonic_ms();
+                let shared = &mut *ptr;
+                if let Some(committed) = shared.hover_hysteresis.update(raw_inside, now) {
+                    let _ = KillTimer(hwnd, TIMER_HOVER_HYSTERESIS);
+                    shared.events.push(PlatformEvent::HoverChanged(committed));
+                } else if let Some(rem) = shared.hover_hysteresis.remaining_ms(now) {
+                    let _ = SetTimer(hwnd, TIMER_HOVER_HYSTERESIS, (rem as u32).max(1), None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_HOVER_HYSTERESIS);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_WAKE => {
+            if !ptr.is_null() {
+                (*ptr).events.push(PlatformEvent::WorkerWake);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FOREGROUND => {
+            if !ptr.is_null() {
+                (*ptr).events.push(PlatformEvent::ForegroundChanged);
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            if !ptr.is_null() {
+                (*ptr).events.push(PlatformEvent::ClipboardUpdated);
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let n = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if n > 0 {
+                        let s = String::from_utf16_lossy(&buf[..n as usize]);
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !ptr.is_null() && !paths.is_empty() {
+                (*ptr).events.push(PlatformEvent::FilesDropped(paths));
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let sub = lparam.0 as u32;
+            if sub == WM_LBUTTONDBLCLK {
+                if !ptr.is_null() {
+                    (*ptr)
+                        .events
+                        .push(PlatformEvent::TrayCommand(TrayMenuCommand::ToggleIsland));
+                }
+            } else if sub == WM_RBUTTONUP {
+                if let Some(cmd) = show_tray_menu(hwnd) {
+                    if !ptr.is_null() {
+                        (*ptr).events.push(PlatformEvent::TrayCommand(cmd));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let scale = (*ptr).scale.max(0.5);
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                (*ptr).events.push(PlatformEvent::MouseMove(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                let scale = (*ptr).scale.max(0.5);
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                (*ptr).events.push(PlatformEvent::MouseDown(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !ptr.is_null() {
+                let scale = (*ptr).scale.max(0.5);
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                (*ptr).events.push(PlatformEvent::MouseUp(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 != TIMER_BACKDROP_POLL {
+                let _ = KillTimer(hwnd, wparam.0);
+            }
+            if !ptr.is_null() {
+                let shared = &mut *ptr;
+                match wparam.0 {
+                    TIMER_HOVER_DWELL => shared.events.push(PlatformEvent::HoverDwellTimer),
+                    TIMER_AUTO_HIDE => shared.events.push(PlatformEvent::AutoHideTimer),
+                    TIMER_BACKDROP_POLL => shared.events.push(PlatformEvent::BackdropPollTimer),
+                    TIMER_HOVER_HYSTERESIS => {
+                        let now = monotonic_ms();
+                        if let Some(committed) = shared.hover_hysteresis.poll(now) {
+                            shared.events.push(PlatformEvent::HoverChanged(committed));
+                        } else if let Some(rem) = shared.hover_hysteresis.remaining_ms(now) {
+                            let _ =
+                                SetTimer(hwnd, TIMER_HOVER_HYSTERESIS, (rem as u32).max(1), None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if !ptr.is_null() {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi >= 48 {
+                    (*ptr).scale = (new_dpi as f32 / 96.0).max(0.5);
+                }
+                (*ptr).events.push(PlatformEvent::DpiOrDisplayChanged);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if !ptr.is_null() {
+                (*ptr).events.push(PlatformEvent::DpiOrDisplayChanged);
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if !ptr.is_null() {
+                (*ptr).events.push(PlatformEvent::PowerStatusChanged);
+            }
+            LRESULT(1)
+        }
+        WM_HOTKEY => {
+            if !ptr.is_null() {
+                (*ptr).events.push(PlatformEvent::Hotkey(wparam.0 as i32));
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub struct WakeSignal {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+unsafe impl Send for WakeSignal {}
+unsafe impl Sync for WakeSignal {}
+
+impl WakeSignal {
+    pub fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.handle);
+        }
+    }
+}
+
+impl Clone for WakeSignal {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle,
+        }
+    }
+}
+
+pub struct OverlayWindow {
+    hwnd: HWND,
+    mouse_hook: HHOOK,
+    fg_hook: HWINEVENTHOOK,
+    tray_icon: Option<HICON>,
+    wake_event: windows::Win32::Foundation::HANDLE,
+    shared: Box<WindowShared>,
+    pub monitor: MonitorRect,
+    pub host_w_dip: f32,
+    pub host_h_dip: f32,
+    acrylic_active: bool,
+    backdrop_timer_active: bool,
+    backdrop_timer_interval_ms: u32,
+}
+
+impl OverlayWindow {
+    pub fn create(monitor_index: usize, host_w_dip: f32, host_h_dip: f32) -> windows::core::Result<Self> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+            let class_name = w!("IslandRS_OverlayClass");
+
+            let arrow_cursor = cached_arrow_cursor();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                hCursor: arrow_cursor,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let monitors = enumerate_monitors();
+            let monitor = monitors
+                .get(monitor_index)
+                .copied()
+                .unwrap_or(monitors[0]);
+            let scale = monitor.scale();
+            let w_px = (host_w_dip * scale).round() as i32;
+            let h_px = (host_h_dip * scale).round() as i32;
+            let x_px = monitor.left + (monitor.width() - w_px) / 2;
+            let y_px = monitor.top;
+
+            // Never set WS_EX_TRANSPARENT: native WM_NCHITTEST returns HTCLIENT inside the
+            // animated pill/notch bounds and HTTRANSPARENT everywhere else on the fixed canvas.
+            let ex_style = WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOPMOST
+                | WS_EX_NOREDIRECTIONBITMAP;
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("IslandRS"),
+                WS_POPUP,
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+
+            let mut shared = Box::new(WindowShared {
+                events: Vec::with_capacity(32),
+                scale,
+                hover_hysteresis: HoverHysteresis::default(),
+            });
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                &mut *shared as *mut WindowShared as isize,
+            );
+
+            HOOK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0)
+                .unwrap_or_default();
+            let fg_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(fg_winevent_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            DragAcceptFiles(hwnd, true);
+            // Exclude island window itself from DXGI Desktop Duplication / WGC to avoid feedback loops
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+            let tray_icon = add_tray_icon(hwnd);
+            let wake_event = CreateEventW(None, false, false, None)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            Ok(Self {
+                hwnd,
+                mouse_hook,
+                fg_hook,
+                tray_icon,
+                wake_event,
+                shared,
+                monitor,
+                host_w_dip,
+                host_h_dip,
+                acrylic_active: false,
+                backdrop_timer_active: false,
+                backdrop_timer_interval_ms: 0,
+            })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn wake_signal(&self) -> WakeSignal {
+        WakeSignal {
+            handle: self.wake_event,
+        }
+    }
+
+    pub fn physical_size(&self) -> (u32, u32) {
+        let s = self.monitor.scale();
+        (
+            (self.host_w_dip * s).round().max(1.0) as u32,
+            (self.host_h_dip * s).round().max(1.0) as u32,
+        )
+    }
+
+    pub fn window_origin_on_monitor_px(&self) -> (i32, i32) {
+        let s = self.monitor.scale();
+        let w_px = (self.host_w_dip * s).round() as i32;
+        ((self.monitor.width() - w_px) / 2, 0)
+    }
+
+    pub fn set_acrylic_backdrop(&mut self, enable: bool) {
+        if self.acrylic_active == enable {
+            return;
+        }
+        self.acrylic_active = enable;
+        apply_window_backdrop(self.hwnd, enable);
+    }
+
+    pub fn set_backdrop_poll(&mut self, enable: bool, interval_ms: u32) {
+        let effective_ms = if interval_ms == 0 {
+            DEFAULT_BACKDROP_POLL_MS
+        } else {
+            interval_ms.clamp(200, 1000)
+        };
+        if self.backdrop_timer_active == enable
+            && (!enable || self.backdrop_timer_interval_ms == effective_ms)
+        {
+            return;
+        }
+        self.backdrop_timer_active = enable;
+        self.backdrop_timer_interval_ms = if enable { effective_ms } else { 0 };
+        unsafe {
+            if enable {
+                let _ = SetTimer(self.hwnd, TIMER_BACKDROP_POLL, effective_ms, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_BACKDROP_POLL);
+            }
+        }
+    }
+
+    pub fn dpi(&self) -> f32 {
+        unsafe {
+            let d = GetDpiForWindow(self.hwnd);
+            if d == 0 {
+                self.monitor.dpi as f32
+            } else {
+                d as f32
+            }
+        }
+    }
+
+    /// Repositions and resizes the static canvas HWND solely in response to `WM_DPICHANGED` / `WM_DISPLAYCHANGE`.
+    pub fn reposition(&mut self, monitor_index: usize) {
+        let monitors = enumerate_monitors();
+        let monitor = monitors
+            .get(monitor_index)
+            .copied()
+            .unwrap_or(monitors[0]);
+        self.monitor = monitor;
+        let scale = monitor.scale();
+        self.shared.scale = scale;
+        let w_px = (self.host_w_dip * scale).round() as i32;
+        let h_px = (self.host_h_dip * scale).round() as i32;
+        let x_px = monitor.left + (monitor.width() - w_px) / 2;
+        let y_px = monitor.top;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Updates the lock-free atomic `HIT_PILL` bounds (used by `WM_NCHITTEST` and `WH_MOUSE_LL`)
+    /// only when any geometric parameter changes.
+    pub fn set_hit_pill(&self, lay: &IslandLayout) {
+        let ear = if lay.notch_mode {
+            notch_ear_radius_dip(lay.expand_t, lay.island_rect.h)
+        } else {
+            0.0
+        };
+        self.set_hit_pill_dip(lay.island_rect, lay.corner_radius, lay.notch_mode, ear);
+    }
+
+    /// Updates the lock-free atomic `HIT_PILL` bounds from explicit DIP pill parameters.
+    pub fn set_hit_pill_dip(
+        &self,
+        rect: RectF,
+        corner_radius_dip: f32,
+        notch_mode: bool,
+        ear_radius_dip: f32,
+    ) {
+        let next = compute_hit_pill_screen_px(
+            self.monitor,
+            self.host_w_dip,
+            rect,
+            corner_radius_dip,
+            notch_mode,
+            ear_radius_dip,
+        );
+        for (slot, val) in HIT_PILL.iter().zip(next.iter()) {
+            if slot.load(Ordering::Relaxed) != *val {
+                slot.store(*val, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Updates `HIT_PILL` from a bounding rectangle using pill-half-height corner rounding.
+    pub fn set_hit_rect_dip(&self, rect: RectF) {
+        self.set_hit_pill_dip(rect, (rect.h * 0.5).min(24.0), false, 0.0);
+    }
+
+    /// Forces strict click-through (`WM_NCHITTEST` -> `HTTRANSPARENT`, hover hook ignored)
+    /// when non-interactive fullscreen Game Strip (`SlimStrip`) is active.
+    pub fn set_force_click_through(&self, force: bool) {
+        let prev = FORCE_PASS_THROUGH.swap(force, Ordering::Relaxed);
+        if force && !prev {
+            HIT_INSIDE_RAW.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn elevate_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn start_one_shot_timer(&self, id: usize, delay_ms: u32) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, id, delay_ms.max(10), None);
+        }
+    }
+
+    pub fn cancel_timer(&self, id: usize) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, id);
+        }
+    }
+
+    /// Blocks completely with 0% CPU until a Win32 message or worker wake event arrives.
+    pub fn wait_for_event_blocking(&self) {
+        self.wait_for_event_timeout_ms(u32::MAX);
+    }
+
+    pub fn wait_for_event_timeout_ms(&self, timeout_ms: u32) {
+        unsafe {
+            let handles = [self.wake_event];
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                timeout_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+
+    pub fn drain_events(&mut self, out: &mut Vec<PlatformEvent>) {
+        out.clear();
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    out.push(PlatformEvent::Quit);
+                } else {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        out.append(&mut self.shared.events);
+    }
+
+    pub fn dwm_flush(&self) {
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+
+    pub fn register_hotkey(&self, id: i32, spec: &str) -> bool {
+        if let Some((mods, vk)) = parse_hotkey(spec) {
+            unsafe { RegisterHotKey(self.hwnd, id, mods, vk).is_ok() }
+        } else {
+            false
+        }
+    }
+
+    pub fn unregister_hotkey(&self, id: i32) {
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, id);
+        }
+    }
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        HOVER_HOOK_ENABLED.store(false, Ordering::SeqCst);
+        FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
+        HOOK_HWND.store(0, Ordering::SeqCst);
+        unsafe {
+            remove_tray_icon(self.hwnd);
+            if let Some(ico) = self.tray_icon.take() {
+                let _ = DestroyIcon(ico);
+            }
+            if !self.fg_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.fg_hook);
+            }
+            if !self.mouse_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.mouse_hook);
+            }
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe fn create_islandrs_icon() -> Option<HICON> {
+    let w = 16i32;
+    let h = 16i32;
+    let mut pixels = vec![0u32; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let in_bg = (1..=14).contains(&x) && (2..=13).contains(&y);
+            let in_pill = (3..=12).contains(&x) && (6..=9).contains(&y);
+            pixels[idx] = if in_pill {
+                0xFF58_A6FF
+            } else if in_bg {
+                0xFF10_141E
+            } else {
+                0x0000_0000
+            };
+        }
+    }
+    let mask = vec![0u8; ((w * h) / 8) as usize];
+    let color_bmp = CreateBitmap(w, h, 1, 32, Some(pixels.as_ptr() as *const core::ffi::c_void));
+    let mask_bmp = CreateBitmap(w, h, 1, 1, Some(mask.as_ptr() as *const core::ffi::c_void));
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let hicon = CreateIconIndirect(&info).ok();
+    let _ = DeleteObject(color_bmp);
+    let _ = DeleteObject(mask_bmp);
+    hicon
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> Option<HICON> {
+    let icon = create_islandrs_icon()?;
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "IslandRS".encode_utf16().collect();
+    let n = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    Some(icon)
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) -> Option<TrayMenuCommand> {
+    let hmenu = CreatePopupMenu().ok()?;
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        TrayMenuCommand::ToggleIsland as usize,
+        w!("Toggle Island"),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        TrayMenuCommand::ToggleShape as usize,
+        w!("Switch Shape (Notch / Island)"),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        TrayMenuCommand::OpenSettings as usize,
+        w!("Settings"),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        TrayMenuCommand::TogglePerfOverlay as usize,
+        w!("Toggle Perf Overlay"),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        TrayMenuCommand::ToggleStartup as usize,
+        w!("Toggle Start with Windows"),
+    );
+    let _ = AppendMenuW(hmenu, MF_STRING, TrayMenuCommand::Exit as usize, w!("Exit"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenuEx(
+        hmenu,
+        (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD).0,
+        pt.x,
+        pt.y,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(hmenu);
+    match cmd.0 as u32 {
+        1001 => Some(TrayMenuCommand::ToggleIsland),
+        1002 => Some(TrayMenuCommand::OpenSettings),
+        1003 => Some(TrayMenuCommand::TogglePerfOverlay),
+        1004 => Some(TrayMenuCommand::ToggleStartup),
+        1005 => Some(TrayMenuCommand::Exit),
+        1006 => Some(TrayMenuCommand::ToggleShape),
+        _ => None,
+    }
+}
+
+fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    let mut mods = HOT_KEY_MODIFIERS(0);
+    let mut key: Option<u32> = None;
+    for part in spec.split('+').map(|s| s.trim().to_ascii_uppercase()) {
+        match part.as_str() {
+            "ALT" => mods |= MOD_ALT,
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "SUPER" => mods |= MOD_WIN,
+            "SPACE" => key = Some(0x20),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_alphanumeric() {
+                    key = Some(b as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+    key.map(|vk| (mods, vk))
+}
+
+pub fn apply_window_backdrop(hwnd: HWND, enable_acrylic: bool) {
+    // Win11 DWMWA_SYSTEMBACKDROP_TYPE = 38; DWMSBT_TRANSIENTWINDOW (Acrylic) = 3, DWMSBT_NONE = 1
+    let backdrop: u32 = if enable_acrylic { 3 } else { 1 };
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &backdrop as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr.is_err() {
+            // Windows 10 fallback via undocumented SetWindowCompositionAttribute in user32.dll
+            #[repr(C)]
+            struct AccentPolicy {
+                accent_state: u32,
+                accent_flags: u32,
+                gradient_color: u32,
+                animation_id: u32,
+            }
+            #[repr(C)]
+            struct WindowCompositionAttribData {
+                attrib: u32,
+                pv_data: *mut core::ffi::c_void,
+                cb_data: usize,
+            }
+            type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+            if let Ok(user32) = windows::Win32::System::LibraryLoader::GetModuleHandleW(w!("user32.dll")) {
+                if let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                    user32,
+                    windows::core::s!("SetWindowCompositionAttribute"),
+                ) {
+                    let set_wca: SetWcaFn = std::mem::transmute(proc);
+                    let mut policy = AccentPolicy {
+                        accent_state: if enable_acrylic { 4 } else { 0 },
+                        accent_flags: 2,
+                        gradient_color: 0x9912_1620,
+                        animation_id: 0,
+                    };
+                    let mut data = WindowCompositionAttribData {
+                        attrib: 19, // WCA_ACCENT_POLICY
+                        pv_data: &mut policy as *mut _ as *mut core::ffi::c_void,
+                        cb_data: std::mem::size_of::<AccentPolicy>(),
+                    };
+                    let _ = set_wca(hwnd, &mut data);
+                }
+            }
+        }
+    }
+}
+
+pub fn is_battery_saver_active() -> bool {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        if GetSystemPowerStatus(&mut sps).is_ok() {
+            return sps.SystemStatusFlag == 1;
+        }
+    }
+    false
+}
+
+pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            // Only exclusive D3D fullscreen pauses overlay; QUNS_BUSY fires on maximized IDEs/browsers.
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return true;
+            }
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == self_hwnd {
+            return false;
+        }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_MAXIMIZE.0) == WS_MAXIMIZE.0 {
+            return false;
+        }
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_err() {
+            return false;
+        }
+        let mons = enumerate_monitors();
+        for m in mons {
+            if fg_rect.left <= m.left
+                && fg_rect.top <= m.top
+                && fg_rect.right >= m.right
+                && fg_rect.bottom >= m.bottom
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub struct QpcClock {
+    freq: f64,
+    last: i64,
+}
+
+impl Default for QpcClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QpcClock {
+    pub fn new() -> Self {
+        let mut freq = 1i64;
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut freq);
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        Self {
+            freq: freq.max(1) as f64,
+            last: now,
+        }
+    }
+
+    pub fn tick_dt(&mut self) -> f32 {
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        let dt = ((now - self.last) as f64 / self.freq) as f32;
+        self.last = now;
+        dt.clamp(0.0005, 0.05)
+    }
+
+    pub fn now_seconds(&self) -> f64 {
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        now as f64 / self.freq
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessPerfSample {
+    pub cpu_percent: f32,
+    pub ram_mb: f32,
+}
+
+pub struct ProcessPerfSampler {
+    last_wall_100ns: u64,
+    last_proc_100ns: u64,
+}
+
+impl Default for ProcessPerfSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessPerfSampler {
+    pub fn new() -> Self {
+        Self {
+            last_wall_100ns: 0,
+            last_proc_100ns: 0,
+        }
+    }
+
+    pub fn sample(&mut self, wall_secs: f64) -> ProcessPerfSample {
+        let ram_mb = unsafe {
+            let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+                ..Default::default()
+            };
+            if GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut pmc2 as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            )
+            .is_ok()
+            {
+                pmc2.PrivateWorkingSetSize as f32 / (1024.0 * 1024.0)
+            } else {
+                let mut pmc = PROCESS_MEMORY_COUNTERS {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                    ..Default::default()
+                };
+                if GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    &mut pmc,
+                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                )
+                .is_ok()
+                {
+                    pmc.WorkingSetSize as f32 / (1024.0 * 1024.0)
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let mut cpu_percent = 0.0f32;
+        unsafe {
+            if GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .is_ok()
+            {
+                let proc_100ns = ft_to_u64(kernel) + ft_to_u64(user);
+                let wall_100ns = (wall_secs * 10_000_000.0) as u64;
+                if self.last_wall_100ns > 0 && wall_100ns > self.last_wall_100ns {
+                    let dp = proc_100ns.saturating_sub(self.last_proc_100ns) as f64;
+                    let dw = (wall_100ns - self.last_wall_100ns) as f64;
+                    let cpus = std::thread::available_parallelism()
+                        .map(|n| n.get() as f64)
+                        .unwrap_or(1.0);
+                    cpu_percent = ((dp / (dw * cpus)) * 100.0) as f32;
+                }
+                self.last_wall_100ns = wall_100ns;
+                self.last_proc_100ns = proc_100ns;
+            }
+        }
+        ProcessPerfSample {
+            cpu_percent,
+            ram_mb,
+        }
+    }
+}
+
+#[inline]
+fn ft_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+pub fn set_start_with_windows(enable: bool) -> bool {
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = w!("IslandRS");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            0,
+            KEY_SET_VALUE | KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let quoted = format!("\"{}\"", exe.display());
+                let wide: Vec<u16> = OsStr::new(&quoted)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                RegSetValueExW(hkey, value_name, 0, REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, value_name);
+            true
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn is_start_with_windows_enabled() -> bool {
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = w!("IslandRS");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let exists = RegQueryValueExW(hkey, value_name, None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub fn app_data_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("IslandRS")
+}
+
+pub fn pcwstr_from_slice(buf: &[u16]) -> PCWSTR {
+    PCWSTR(buf.as_ptr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_pill_scales_across_dpi_and_multi_monitor() {
+        let host_w = IslandLayout::HOST_W;
+        let pill = RectF::new((host_w - 216.0) * 0.5, 10.0, 216.0, 34.0);
+
+        for (dpi, left_origin) in [(96u32, 0i32), (120u32, 1920i32), (144u32, -2560i32)] {
+            let mon = MonitorRect {
+                left: left_origin,
+                top: 0,
+                right: left_origin + 2560,
+                bottom: 1440,
+                dpi,
+            };
+            let packed = compute_hit_pill_screen_px(mon, host_w, pill, 17.0, false, 0.0);
+            let l = f32::from_bits(packed[0]);
+            let t = f32::from_bits(packed[1]);
+            let r = f32::from_bits(packed[2]);
+            let b = f32::from_bits(packed[3]);
+            let rad = f32::from_bits(packed[4]);
+
+            let scale = dpi as f32 / 96.0;
+            let expected_center_x = left_origin as f32 + 1280.0;
+            assert!(((l + r) * 0.5 - expected_center_x).abs() < 1.5);
+            assert!((t - 10.0 * scale).abs() < 0.01);
+            assert!(((b - t) - 34.0 * scale).abs() < 0.01);
+            assert!((rad - 17.0 * scale).abs() < 0.01);
+
+            let cx = expected_center_x.round() as i32;
+            let cy = ((t + b) * 0.5).round() as i32;
+            assert!(pill_hit_test_px(cx as f32 + 0.5, cy as f32 + 0.5, l, t, r, b, rad, false, 0.0));
+            // Outside pill (browser tab strip to the left inside the 640x380 canvas)
+            let outside_x = (l - 12.0 * scale).round() as i32;
+            assert!(!pill_hit_test_px(outside_x as f32 + 0.5, cy as f32 + 0.5, l, t, r, b, rad, false, 0.0));
+            // Outer rounded corner box excluded
+            assert!(!pill_hit_test_px(l + 0.5, t + 0.5, l, t, r, b, rad, false, 0.0));
+        }
+    }
+
+    #[test]
+    fn hit_pill_notch_ears_pass_through_under_concave_curve() {
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            dpi: 120, // 125%
+        };
+        let host_w = IslandLayout::HOST_W;
+        let pill = RectF::new((host_w - 216.0) * 0.5, 0.0, 216.0, 34.0);
+        let packed = compute_hit_pill_screen_px(mon, host_w, pill, 16.0, true, 10.0);
+        let l = f32::from_bits(packed[0]);
+        let t = f32::from_bits(packed[1]);
+        let r = f32::from_bits(packed[2]);
+        let b = f32::from_bits(packed[3]);
+        let rad = f32::from_bits(packed[4]);
+        let ear = f32::from_bits(packed[6]);
+
+        let scale = mon.scale();
+        // Inside top-left concave ear fillet
+        assert!(pill_hit_test_px(l - 1.0, t + 1.0, l, t, r, b, rad, true, ear));
+        // Outside under the concave bezier ear curve -> HTTRANSPARENT
+        assert!(!pill_hit_test_px(l - ear + 1.0, t + ear - 1.0, l, t, r, b, rad, true, ear));
+        assert!(!pill_hit_test_px(l - 2.0 * scale, t + 5.0 * scale, l, t, r, b, rad, true, ear));
+        // Browser tab strip outside right ear -> HTTRANSPARENT
+        assert!(!pill_hit_test_px(r + 14.0 * scale, t + 2.0 * scale, l, t, r, b, rad, true, ear));
+    }
+
+    #[test]
+    fn tray_shape_command_and_backdrop_poll_defaults() {
+        assert_eq!(TrayMenuCommand::ToggleShape as usize, 1006);
+        assert!((200..=250).contains(&DEFAULT_BACKDROP_POLL_MS));
+    }
+
+    #[test]
+    fn force_pass_through_toggles_hit_test_without_panicking() {
+        FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
+        assert!(!FORCE_PASS_THROUGH.load(Ordering::Relaxed));
+        FORCE_PASS_THROUGH.store(true, Ordering::SeqCst);
+        assert!(FORCE_PASS_THROUGH.load(Ordering::Relaxed));
+        FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
+    }
+}
