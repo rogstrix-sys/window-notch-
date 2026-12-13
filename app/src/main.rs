@@ -30,12 +30,17 @@ use islandrs_timers::TimerService;
 use islandrs_widgets::WidgetsService;
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::WindowsAndMessaging::HTCLIENT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, GWL_EXSTYLE, HTCLIENT, WS_EX_TRANSPARENT,
+};
 
 struct CliArgs {
     perf_overlay: bool,
     perf_log: bool,
     perf_log_out: Option<PathBuf>,
+    debug_hitbox: bool,
+    debug_hitbox_out: Option<PathBuf>,
+    debug_hitbox_check: bool,
     smoke_ms: Option<u64>,
     dump_collapsed_png: Option<PathBuf>,
     dump_expanded_png: Option<PathBuf>,
@@ -51,6 +56,9 @@ fn parse_args() -> CliArgs {
         perf_overlay: false,
         perf_log: false,
         perf_log_out: None,
+        debug_hitbox: false,
+        debug_hitbox_out: None,
+        debug_hitbox_check: false,
         smoke_ms: None,
         dump_collapsed_png: None,
         dump_expanded_png: None,
@@ -66,6 +74,9 @@ fn parse_args() -> CliArgs {
             "--perf-overlay" => out.perf_overlay = true,
             "--perf-log" => out.perf_log = true,
             "--perf-log-out" => out.perf_log_out = it.next().map(PathBuf::from),
+            "--debug-hitbox" => out.debug_hitbox = true,
+            "--debug-hitbox-out" => out.debug_hitbox_out = it.next().map(PathBuf::from),
+            "--debug-hitbox-check" => out.debug_hitbox_check = true,
             "--smoke-ms" => {
                 if let Some(v) = it.next() {
                     out.smoke_ms = v.parse().ok();
@@ -82,6 +93,95 @@ fn parse_args() -> CliArgs {
         }
     }
     out
+}
+
+struct HitboxDebugLogger {
+    enabled: bool,
+    out_file: Option<std::fs::File>,
+}
+
+impl HitboxDebugLogger {
+    fn new(enabled: bool, out_path: Option<&std::path::Path>) -> Self {
+        let out_file = out_path.and_then(|p| {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::File::create(p).ok()
+        });
+        Self {
+            enabled: enabled || out_path.is_some(),
+            out_file,
+        }
+    }
+
+    fn log_transition(&mut self, win: &OverlayWindow, passthrough: bool) {
+        if !self.enabled {
+            return;
+        }
+        let (cx, cy) = OverlayWindow::cursor_screen_pos();
+        self.log_transition_with_cursor(win, passthrough, cx, cy);
+    }
+
+    fn log_transition_with_cursor(
+        &mut self,
+        win: &OverlayWindow,
+        passthrough: bool,
+        cx: i32,
+        cy: i32,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let state = if passthrough { "ON" } else { "OFF" };
+        let (l, t, r, b) = win.current_hit_pill_px();
+        let line = format!(
+            "[PASSTHROUGH: {state}] cursor=({cx},{cy}) pill=({l:.1},{t:.1},{r:.1},{b:.1})"
+        );
+        eprintln!("{line}");
+        if let Some(ref mut f) = self.out_file {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn apply_passthrough(
+    win: &mut OverlayWindow,
+    passthrough: bool,
+    logger: &mut HitboxDebugLogger,
+) -> bool {
+    let changed = win.set_passthrough(passthrough);
+    if changed {
+        logger.log_transition(win, passthrough);
+    }
+    changed
+}
+
+fn run_passthrough_watchdog(
+    win: &mut OverlayWindow,
+    sm: &mut StateMachine,
+    cfg: &AppConfig,
+    logger: &mut HitboxDebugLogger,
+) -> bool {
+    let is_collapsed_or_dismissing = matches!(
+        sm.state,
+        IslandState::Collapsed | IslandState::AutoHidden | IslandState::Dismissing
+    );
+    let force_strip = sm.is_fullscreen_slim_strip(cfg);
+    if win.ensure_collapsed_passthrough_watchdog(is_collapsed_or_dismissing, force_strip) {
+        if sm.pointer_inside {
+            sm.pointer_inside = false;
+            sm.pressed = false;
+            sm.hovered_stat_card = None;
+        }
+        logger.log_transition(win, true);
+        true
+    } else {
+        false
+    }
 }
 
 fn load_or_default_config() -> AppConfig {
@@ -539,6 +639,11 @@ fn main() {
         sm.backdrop_luma = sm.target_backdrop_luma;
     }
 
+    let mut hitbox_logger = HitboxDebugLogger::new(
+        args.debug_hitbox || args.debug_hitbox_check,
+        args.debug_hitbox_out.as_deref(),
+    );
+
     if let Some(ref p) = args.dump_collapsed_png {
         if let Ok(lay) = renderer.render_frame_and_dump(&sm, &cfg, &vm, init_perf, p) {
             win.set_hit_pill(&lay);
@@ -790,8 +895,39 @@ fn main() {
         dump_contrast_showcase(dir, &mut renderer, &mut sm, &cfg, &mut vm, init_perf, &mut cmds);
     }
 
+    let startup_lay = IslandLayout::compute(&sm, cfg.mode, &mut renderer.scratch.layout_scratch);
+    win.set_hit_pill(&startup_lay);
+    let mut last_layout: Option<IslandLayout> = Some(startup_lay);
+    hitbox_logger.log_transition(&win, win.is_passthrough());
+
+    if args.debug_hitbox_check {
+        let (ok, summary) = run_debug_hitbox_check(
+            &mut win,
+            &mut renderer,
+            &mut sm,
+            &cfg,
+            &mut cmds,
+            &mut hitbox_logger,
+        );
+        println!("{summary}");
+        detach_listener(win.hwnd());
+        unsafe { CoUninitialize() };
+        if !ok {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.perf_log {
-        let report = run_perf_log_benchmark(&mut win, &mut renderer, &mut sm, &cfg, &vm, &mut cmds);
+        let report = run_perf_log_benchmark(
+            &mut win,
+            &mut renderer,
+            &mut sm,
+            &cfg,
+            &vm,
+            &mut cmds,
+            &mut hitbox_logger,
+        );
         println!("{report}");
         if let Some(ref p) = args.perf_log_out {
             let _ = std::fs::write(p, &report);
@@ -819,8 +955,8 @@ fn main() {
 
     let mut needs_redraw = false;
     let mut animating = false;
+    let mut was_animating = false;
     let mut last_backdrop_poll = Instant::now();
-    let mut last_layout: Option<IslandLayout> = None;
     let mut active_slider: Option<(HitAction, RectF)> = None;
 
     loop {
@@ -920,16 +1056,16 @@ fn main() {
                 break;
                 }
                 PlatformEvent::HoverChanged(inside) => {
-                    let uev = if inside {
-                        UiEvent::PointerEntered
+                    let force_strip = sm.is_fullscreen_slim_strip(&cfg);
+                    if inside && !force_strip {
+                        apply_passthrough(&mut win, false, &mut hitbox_logger);
+                        sm.handle(UiEvent::PointerEntered, &cfg, &mut cmds);
                     } else {
                         sm.hovered_stat_card = None;
-                        if !sm.pressed {
-                            active_slider = None;
-                        }
-                        UiEvent::PointerLeft
-                    };
-                    sm.handle(uev, &cfg, &mut cmds);
+                        active_slider = None;
+                        sm.handle(UiEvent::PointerLeft, &cfg, &mut cmds);
+                        apply_passthrough(&mut win, true, &mut hitbox_logger);
+                    }
                     needs_redraw = true;
                 }
                 PlatformEvent::MouseMove(x, y) => {
@@ -1091,7 +1227,11 @@ fn main() {
                                     telemetry = Some(TelemetryService::start(Arc::clone(&wake_cb)));
                                 }
                                 sm.handle(UiEvent::ConfigUpdated, &cfg, &mut cmds);
-                                win.set_force_click_through(sm.is_fullscreen_slim_strip(&cfg));
+                                let force_strip = sm.is_fullscreen_slim_strip(&cfg);
+                                win.set_force_click_through(force_strip);
+                                if force_strip {
+                                    apply_passthrough(&mut win, true, &mut hitbox_logger);
+                                }
                                 save_config(&cfg);
                             }
                             HitAction::TogglePillTelemetry => {
@@ -1154,6 +1294,9 @@ fn main() {
                     let (w, h) = win.physical_size();
                     let d = win.dpi();
                     let _ = renderer.resize(w, h, d, cfg.monitor_index);
+                    if let Some(ref lay) = last_layout {
+                        win.set_hit_pill(lay);
+                    }
                     needs_redraw = true;
                 }
                 PlatformEvent::PowerStatusChanged => {
@@ -1164,7 +1307,11 @@ fn main() {
                 PlatformEvent::ForegroundChanged => {
                     let fs = is_fullscreen_app_active(win.hwnd());
                     sm.handle(UiEvent::FullscreenChanged(fs), &cfg, &mut cmds);
-                    win.set_force_click_through(sm.is_fullscreen_slim_strip(&cfg));
+                    let force_strip = sm.is_fullscreen_slim_strip(&cfg);
+                    win.set_force_click_through(force_strip);
+                    if force_strip {
+                        apply_passthrough(&mut win, true, &mut hitbox_logger);
+                    }
                     if fs
                         && cfg.effective_fullscreen_strip_mode() == FullscreenStripMode::SlimStrip
                         && telemetry.is_none()
@@ -1323,9 +1470,11 @@ fn main() {
 
         let dt = clock.tick_dt();
         let still_anim = sm.step(dt, &cfg);
+        let settled_this_tick = was_animating && !still_anim;
         animating = still_anim;
+        was_animating = still_anim;
 
-        if needs_redraw || animating {
+        if needs_redraw || animating || settled_this_tick {
             sync_view_model(
                 &mut sm,
                 &cfg,
@@ -1365,6 +1514,10 @@ fn main() {
                     last_layout = Some(lay);
                 }
                 last_frame_us = t0.elapsed().as_micros() as u64;
+            } else {
+                let lay = IslandLayout::compute(&sm, cfg.mode, &mut renderer.scratch.layout_scratch);
+                win.set_hit_pill(&lay);
+                last_layout = Some(lay);
             }
             needs_redraw = false;
 
@@ -1372,6 +1525,8 @@ fn main() {
                 win.dwm_flush();
             }
         }
+
+        run_passthrough_watchdog(&mut win, &mut sm, &cfg, &mut hitbox_logger);
     }
 
     detach_listener(win.hwnd());
@@ -1390,6 +1545,93 @@ fn percentile_ms(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
+fn run_debug_hitbox_check(
+    win: &mut OverlayWindow,
+    renderer: &mut GpuRenderer,
+    sm: &mut StateMachine,
+    base_cfg: &AppConfig,
+    cmds: &mut Vec<UiCommand>,
+    logger: &mut HitboxDebugLogger,
+) -> (bool, String) {
+    let mut cfg = base_cfg.clone();
+    cfg.mode = AppearanceMode::FloatingIsland;
+
+    // 1. Verify startup/collapsed passthrough is ON in both OverlayWindow and Win32 GWL_EXSTYLE.
+    sm.handle(UiEvent::CollapseNow, &cfg, cmds);
+    sm.springs.snap_all();
+    let lay_col = IslandLayout::compute(sm, cfg.mode, &mut renderer.scratch.layout_scratch);
+    win.set_hit_pill(&lay_col);
+    win.set_force_click_through(false);
+    let _ = win.set_passthrough(true);
+    let ex_style_start = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+    let startup_transparent =
+        win.is_passthrough() && (ex_style_start & WS_EX_TRANSPARENT.0) != 0;
+
+    let (l, t, r, b) = win.current_hit_pill_px();
+    let cx = ((l + r) * 0.5).round() as i32;
+    let cy = ((t + b) * 0.5).round() as i32;
+
+    // 2. Simulate pointer enter inside collapsed pill -> passthrough OFF.
+    sm.handle(UiEvent::PointerEntered, &cfg, cmds);
+    if win.set_passthrough(false) {
+        logger.log_transition_with_cursor(win, false, cx, cy);
+    }
+    let ex_style_inside = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+    let inside_cleared =
+        !win.is_passthrough() && (ex_style_inside & WS_EX_TRANSPARENT.0) == 0;
+
+    // 3. Simulate fast swipe exit to 5px below collapsed pill -> watchdog flips passthrough ON.
+    let below_y = (b + 5.0).round() as i32;
+    sm.handle(UiEvent::PointerLeft, &cfg, cmds);
+    while sm.springs.is_active() {
+        let _ = sm.step(1.0 / 120.0, &cfg);
+    }
+    let lay_settled = IslandLayout::compute(sm, cfg.mode, &mut renderer.scratch.layout_scratch);
+    win.set_hit_pill(&lay_settled);
+    let watchdog_flipped =
+        win.evaluate_collapsed_passthrough_watchdog(true, false, (cx, below_y));
+    if watchdog_flipped {
+        logger.log_transition_with_cursor(win, true, cx, below_y);
+    }
+    let ex_style_below = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+    let below_restored =
+        win.is_passthrough() && (ex_style_below & WS_EX_TRANSPARENT.0) != 0;
+    let five_px_outside = !lay_settled.pill_contains(
+        lay_settled.island_rect.x + lay_settled.island_rect.w * 0.5,
+        lay_settled.island_rect.y + lay_settled.island_rect.h + 5.0,
+    ) && renderer.scratch.layout_scratch.hit_test(
+        lay_settled.island_rect.x + lay_settled.island_rect.w * 0.5,
+        lay_settled.island_rect.y + lay_settled.island_rect.h + 5.0,
+    ).is_none();
+
+    // 4. Simulate force_strip while inside pill -> watchdog forces passthrough ON.
+    let _ = win.set_passthrough(false);
+    let force_flipped = win.evaluate_collapsed_passthrough_watchdog(false, true, (cx, cy));
+    if force_flipped {
+        logger.log_transition_with_cursor(win, true, cx, cy);
+    }
+    let force_ok = win.is_passthrough();
+
+    // Restore clean collapsed state.
+    sm.handle(UiEvent::CollapseNow, &cfg, cmds);
+    sm.springs.snap_all();
+    let lay_restore = IslandLayout::compute(sm, base_cfg.mode, &mut renderer.scratch.layout_scratch);
+    win.set_hit_pill(&lay_restore);
+    let _ = win.set_passthrough(true);
+
+    let ok = startup_transparent
+        && inside_cleared
+        && watchdog_flipped
+        && below_restored
+        && five_px_outside
+        && force_flipped
+        && force_ok;
+    let summary = format!(
+        "DEBUG_HITBOX_CHECK ok={ok} startup_transparent={startup_transparent} inside_cleared={inside_cleared} watchdog_flipped={watchdog_flipped} below_restored={below_restored} five_px_outside={five_px_outside} force_ok={force_ok} pill=({l:.1},{t:.1},{r:.1},{b:.1})"
+    );
+    (ok, summary)
+}
+
 fn run_perf_log_benchmark(
     win: &mut OverlayWindow,
     renderer: &mut GpuRenderer,
@@ -1397,6 +1639,7 @@ fn run_perf_log_benchmark(
     base_cfg: &AppConfig,
     vm: &RenderViewModel,
     cmds: &mut Vec<UiCommand>,
+    hitbox_logger: &mut HitboxDebugLogger,
 ) -> String {
     let mut perf_cfg = base_cfg.clone();
     perf_cfg.theme = ThemeVariant::LiquidGlass;
@@ -1584,7 +1827,10 @@ fn run_perf_log_benchmark(
     let ear = notch_ear_radius_dip(lay_notch.expand_t, lay_notch.island_rect.h);
     let notch_ear_in = lay_notch.pill_contains(lay_notch.island_rect.x - 1.0, 1.0);
     let notch_ear_out = lay_notch.pill_contains(lay_notch.island_rect.x - ear + 1.0, ear - 1.0);
-    let hit_test_ok = c_in && !c_out && px_in && !px_out && notch_ear_in && !notch_ear_out;
+    let (hitbox_check_ok, _) =
+        run_debug_hitbox_check(win, renderer, sm, &perf_cfg, cmds, hitbox_logger);
+    let hit_test_ok =
+        c_in && !c_out && px_in && !px_out && notch_ear_in && !notch_ear_out && hitbox_check_ok;
 
     let mut sorted_render = render_times_ms.clone();
     sorted_render.sort_by(|a, b| a.total_cmp(b));
@@ -1608,7 +1854,7 @@ fn run_perf_log_benchmark(
          dropped_60hz(>16.67ms)={} dropped_120hz(>8.33ms)={}\n\
          active_cpu_pct={:.2} idle_cpu_pct={:.2} cpu_delta_pct={:.2} ram_mb={:.2}\n\
          rapid_hover_flicker_commits={} hover_toggle_cpu_pct={:.2} hover_settled={}\n\
-         cursor_ok={} hit_test_ok={} (rect_in={} rect_out={} px_in={} px_out={} notch_ear_in={} notch_ear_out={})",
+         cursor_ok={} hit_test_ok={} hitbox_check_ok={} (rect_in={} rect_out={} px_in={} px_out={} notch_ear_in={} notch_ear_out={})",
         render_times_ms.len(),
         settled_stop_count,
         settled_stops_clean,
@@ -1628,6 +1874,7 @@ fn run_perf_log_benchmark(
         hover_settled,
         cursor_ok,
         hit_test_ok,
+        hitbox_check_ok,
         c_in,
         c_out,
         px_in,

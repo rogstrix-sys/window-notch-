@@ -206,6 +206,8 @@ impl StateMachine {
                     if cfg.auto_hide_when_idle {
                         cmds.push(UiCommand::ScheduleAutoHide(cfg.auto_hide_delay_ms));
                     }
+                } else if matches!(self.state, IslandState::Collapsed | IslandState::Dismissing) {
+                    self.apply_targets(cfg, false);
                 }
             }
             UiEvent::HoverDwellElapsed => {
@@ -251,6 +253,13 @@ impl StateMachine {
             }
             UiEvent::ToggleExpand => match self.state {
                 IslandState::Expanded(_) => {
+                    self.hovered_stat_card = None;
+                    cmds.push(UiCommand::CancelHoverDwell);
+                    if !self.pointer_inside {
+                        self.pressed = false;
+                        self.springs.hover_scale.set_target(1.0);
+                        self.springs.press_scale_reset();
+                    }
                     self.state = IslandState::Collapsed;
                     self.apply_targets(cfg, false);
                 }
@@ -274,6 +283,9 @@ impl StateMachine {
                 self.pointer_inside = false;
                 self.pressed = false;
                 self.hovered_stat_card = None;
+                cmds.push(UiCommand::CancelHoverDwell);
+                self.springs.hover_scale.set_target(1.0);
+                self.springs.press_scale_reset();
                 self.state = IslandState::Collapsed;
                 self.apply_targets(cfg, false);
             }
@@ -307,6 +319,9 @@ impl StateMachine {
 
         if reduce_motion {
             self.springs.snap_all();
+            if matches!(self.state, IslandState::Dismissing) {
+                self.state = IslandState::Collapsed;
+            }
         }
         true
     }
@@ -330,7 +345,7 @@ impl StateMachine {
             self.anim_clock_secs = (self.anim_clock_secs + dt) % 60.0;
             active = true;
         }
-        if !active && matches!(self.state, IslandState::Dismissing) {
+        if !self.springs.is_active() && matches!(self.state, IslandState::Dismissing) {
             self.state = IslandState::Collapsed;
         }
         active
@@ -475,5 +490,67 @@ mod tests {
         cfg.set_fullscreen_strip_mode(FullscreenStripMode::SlimStrip);
         assert!(!sm.should_pause_rendering(&cfg));
         assert!(sm.is_fullscreen_slim_strip(&cfg));
+    }
+
+    #[test]
+    fn fast_swipe_mid_expand_clears_interaction_and_recovers_collapsed() {
+        let cfg = AppConfig::default();
+        let mut sm = StateMachine::new(&cfg);
+        let mut cmds = Vec::new();
+
+        // Enter -> dwell -> mid-expand press & stat card hover, then fast swipe out mid-flight.
+        sm.handle(UiEvent::PointerEntered, &cfg, &mut cmds);
+        assert_eq!(sm.state, IslandState::Peek);
+        sm.handle(UiEvent::SelectTab(TabId::Widgets), &cfg, &mut cmds);
+        assert_eq!(sm.state, IslandState::Expanded(TabId::Widgets));
+        sm.handle(UiEvent::PressDown, &cfg, &mut cmds);
+        sm.hovered_stat_card = Some(2);
+
+        // Advance only a few frames so springs are still mid-flight.
+        for _ in 0..4 {
+            assert!(sm.step(1.0 / 120.0, &cfg));
+        }
+        assert!(sm.springs.width.value < StateMachine::EXPANDED_W);
+
+        // Fast swipe exit mid-flight: must immediately clear interaction and target collapsed.
+        sm.handle(UiEvent::PointerLeft, &cfg, &mut cmds);
+        assert!(!sm.pointer_inside);
+        assert!(!sm.pressed);
+        assert_eq!(sm.hovered_stat_card, None);
+        assert_eq!(sm.state, IslandState::Dismissing);
+        assert!(cmds.iter().any(|c| matches!(c, UiCommand::CancelHoverDwell)));
+        assert!((sm.springs.width.target - StateMachine::COLLAPSED_W).abs() < 1e-4);
+        assert!((sm.springs.height.target - StateMachine::COLLAPSED_H).abs() < 1e-4);
+        assert!((sm.springs.hover_scale.target - 1.0).abs() < 1e-4);
+        assert!((sm.springs.squash_x.target - 1.0).abs() < 1e-4);
+        assert!((sm.springs.squash_y.target - 1.0).abs() < 1e-4);
+
+        // Even with playing visualizer active, springs must settle Dismissing -> Collapsed.
+        sm.activity = ActivityBadge::Playing {
+            title: "Track".to_string(),
+        };
+        let mut steps = 0;
+        while sm.springs.is_active() {
+            sm.step(1.0 / 120.0, &cfg);
+            steps += 1;
+            assert!(steps < 300);
+        }
+        assert_eq!(sm.state, IslandState::Collapsed);
+        assert!((sm.springs.height.value - StateMachine::COLLAPSED_H).abs() < 1e-4);
+        assert!((sm.springs.hover_scale.value - 1.0).abs() < 1e-4);
+
+        // Also verify mid-Peek fast-swipe exit before HoverDwellElapsed.
+        sm.activity = ActivityBadge::None;
+        sm.handle(UiEvent::PointerEntered, &cfg, &mut cmds);
+        assert_eq!(sm.state, IslandState::Peek);
+        let _ = sm.step(1.0 / 120.0, &cfg);
+        sm.handle(UiEvent::PointerLeft, &cfg, &mut cmds);
+        assert_eq!(sm.state, IslandState::Dismissing);
+        assert!(!sm.pointer_inside);
+        // Late dwell timer must be ignored once pointer_inside is false.
+        sm.handle(UiEvent::HoverDwellElapsed, &cfg, &mut cmds);
+        assert_eq!(sm.state, IslandState::Dismissing);
+        while sm.step(1.0 / 120.0, &cfg) {}
+        assert_eq!(sm.state, IslandState::Collapsed);
     }
 }

@@ -1,24 +1,25 @@
-//! Win32 platform layer: non-activating topmost DComp window, native `WM_NCHITTEST` +
-//! `WM_SETCURSOR`, zero-alloc `WH_MOUSE_LL` hover sampling with 14ms hysteresis,
-//! event-driven `MsgWaitForMultipleObjectsEx` loop, DPI/multi-monitor, fullscreen/battery, and metrics.
+//! Win32 platform layer: non-activating topmost DComp window, `WS_EX_TRANSPARENT`
+//! cross-process click-through, native `WM_NCHITTEST` + `WM_SETCURSOR`, zero-alloc
+//! `WH_MOUSE_LL` hover sampling with 14ms/16ms hysteresis, event-driven
+//! `MsgWaitForMultipleObjectsEx` loop, DPI/multi-monitor, fullscreen/battery, and metrics.
 
 pub mod cursor_hover;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 use cursor_hover::{cached_arrow_cursor, handle_setcursor, monotonic_ms, HoverHysteresis};
 use islandrs_core::layout::{notch_ear_radius_dip, pill_hit_test_px, IslandLayout, RectF};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW,
+    CreateBitmap, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC,
+    HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -51,17 +52,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, KillTimer, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, GWL_STYLE,
-    GWLP_USERDATA, HHOOK, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, MA_NOACTIVATE,
-    MF_STRING, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HHOOK,
+    HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MA_NOACTIVATE, MF_STRING,
+    MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLIPBOARDUPDATE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_POPUP,
 };
 
 pub const WM_APP_HOVER_CHANGE: u32 = WM_APP + 1;
@@ -74,6 +77,8 @@ pub const TIMER_AUTO_HIDE: usize = 2;
 pub const TIMER_BACKDROP_POLL: usize = 3;
 pub const TIMER_HOVER_HYSTERESIS: usize = 4;
 pub const DEFAULT_BACKDROP_POLL_MS: u32 = 220;
+/// Extra vertical slack (in DIPs) added below max expanded canvas height for `WH_MOUSE_LL` prefilter.
+pub const TOP_STRIP_PADDING_DIP: f32 = 24.0;
 
 static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Lock-free atomic pill bounds in screen physical pixels:
@@ -87,9 +92,23 @@ static HIT_PILL: [AtomicU32; 7] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// Screen-Y limit (`monitor.top + (max_expanded_h + 24px) * scale`) for O(1) `WH_MOUSE_LL` prefilter.
+static HIT_TOP_STRIP_LIMIT_PX: AtomicI32 = AtomicI32::new(i32::MAX);
 static HIT_INSIDE_RAW: AtomicBool = AtomicBool::new(false);
 static HOVER_HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
 static FORCE_PASS_THROUGH: AtomicBool = AtomicBool::new(false);
+
+/// Computes the physical screen-Y threshold for the fast `WH_MOUSE_LL` top-strip prefilter.
+#[inline]
+pub fn compute_top_strip_limit_px(monitor: MonitorRect, max_expanded_h_dip: f32) -> i32 {
+    monitor.top + ((max_expanded_h_dip + TOP_STRIP_PADDING_DIP) * monitor.scale()).round() as i32
+}
+
+/// Returns the current OS cursor position `(x, y)` in screen physical pixels.
+#[inline]
+pub fn cursor_screen_pos() -> (i32, i32) {
+    OverlayWindow::cursor_screen_pos()
+}
 
 #[inline]
 pub fn compute_hit_pill_screen_px(
@@ -143,7 +162,12 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         && !FORCE_PASS_THROUGH.load(Ordering::Relaxed)
     {
         let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        let inside = hit_pill_contains_screen_px(ms.pt.x, ms.pt.y);
+        let top_limit = HIT_TOP_STRIP_LIMIT_PX.load(Ordering::Relaxed);
+        let inside = if ms.pt.y <= top_limit {
+            hit_pill_contains_screen_px(ms.pt.x, ms.pt.y)
+        } else {
+            false
+        };
         let prev = HIT_INSIDE_RAW.load(Ordering::Relaxed);
         if inside != prev {
             HIT_INSIDE_RAW.store(inside, Ordering::Relaxed);
@@ -229,6 +253,37 @@ pub fn enumerate_monitors() -> Vec<MonitorRect> {
         });
     }
     list
+}
+
+fn monitor_rect_from_hwnd(hwnd: HWND) -> Option<MonitorRect> {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmon, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let win_dpi = GetDpiForWindow(hwnd);
+        let dpi = if win_dpi >= 48 {
+            win_dpi
+        } else {
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            dpi_x.max(48)
+        };
+        let r = mi.monitorInfo.rcMonitor;
+        Some(MonitorRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            dpi,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,6 +564,7 @@ pub struct OverlayWindow {
     pub monitor: MonitorRect,
     pub host_w_dip: f32,
     pub host_h_dip: f32,
+    passthrough_active: bool,
     acrylic_active: bool,
     backdrop_timer_active: bool,
     backdrop_timer_interval_ms: u32,
@@ -543,12 +599,16 @@ impl OverlayWindow {
             let x_px = monitor.left + (monitor.width() - w_px) / 2;
             let y_px = monitor.top;
 
-            // Never set WS_EX_TRANSPARENT: native WM_NCHITTEST returns HTCLIENT inside the
-            // animated pill/notch bounds and HTTRANSPARENT everywhere else on the fixed canvas.
+            // Default WS_EX_LAYERED | WS_EX_TRANSPARENT ON for true cross-process click-through
+            // across the 640x380 host HWND (WS_EX_TRANSPARENT alone only applies intra-thread on Windows);
+            // SetLayeredWindowAttributes(..., 255, LWA_ALPHA) keeps DComp visuals opaque while allowing
+            // set_passthrough to flip ONLY WS_EX_TRANSPARENT when WH_MOUSE_LL enters HIT_PILL.
             let ex_style = WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE
                 | WS_EX_TOPMOST
-                | WS_EX_NOREDIRECTIONBITMAP;
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT;
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -564,6 +624,7 @@ impl OverlayWindow {
                 hinst,
                 None,
             )?;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
 
             let mut shared = Box::new(WindowShared {
                 events: Vec::with_capacity(32),
@@ -577,6 +638,8 @@ impl OverlayWindow {
             );
 
             HOOK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            HIT_INSIDE_RAW.store(false, Ordering::SeqCst);
+            HOVER_HOOK_ENABLED.store(true, Ordering::SeqCst);
             FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
             let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0)
                 .unwrap_or_default();
@@ -597,7 +660,7 @@ impl OverlayWindow {
             let wake_event = CreateEventW(None, false, false, None)?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-            Ok(Self {
+            let mut win = Self {
                 hwnd,
                 mouse_hook,
                 fg_hook,
@@ -607,10 +670,13 @@ impl OverlayWindow {
                 monitor,
                 host_w_dip,
                 host_h_dip,
+                passthrough_active: true,
                 acrylic_active: false,
                 backdrop_timer_active: false,
                 backdrop_timer_interval_ms: 0,
-            })
+            };
+            win.sync_monitor_from_hwnd();
+            Ok(win)
         }
     }
 
@@ -679,6 +745,101 @@ impl OverlayWindow {
         }
     }
 
+    /// Synchronizes `self.monitor`, DPI scale, and the `WH_MOUSE_LL` top-strip prefilter
+    /// from the live HWND using `MonitorFromWindow` and `GetDpiForWindow`.
+    pub fn sync_monitor_from_hwnd(&mut self) {
+        if let Some(mon) = monitor_rect_from_hwnd(self.hwnd) {
+            self.monitor = mon;
+            self.shared.scale = mon.scale();
+        }
+        HIT_TOP_STRIP_LIMIT_PX.store(
+            compute_top_strip_limit_px(self.monitor, self.host_h_dip),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Toggles ONLY `GWL_EXSTYLE` `WS_EX_TRANSPARENT` via `SetWindowLongPtrW` when
+    /// `self.passthrough_active != passthrough`. Returns `true` if state changed.
+    pub fn set_passthrough(&mut self, passthrough: bool) -> bool {
+        if self.passthrough_active == passthrough {
+            return false;
+        }
+        unsafe {
+            let current = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            let next = if passthrough {
+                current | WS_EX_TRANSPARENT.0
+            } else {
+                current & !WS_EX_TRANSPARENT.0
+            };
+            if next != current {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next as isize);
+            }
+        }
+        self.passthrough_active = passthrough;
+        true
+    }
+
+    /// Returns `true` when OS-level `WS_EX_TRANSPARENT` click-through is currently active.
+    #[inline]
+    pub fn is_passthrough(&self) -> bool {
+        self.passthrough_active
+    }
+
+    /// Returns the current atomic `HIT_PILL` bounding box `(left, top, right, bottom)` in screen pixels.
+    #[inline]
+    pub fn current_hit_pill_px(&self) -> (f32, f32, f32, f32) {
+        (
+            f32::from_bits(HIT_PILL[0].load(Ordering::Relaxed)),
+            f32::from_bits(HIT_PILL[1].load(Ordering::Relaxed)),
+            f32::from_bits(HIT_PILL[2].load(Ordering::Relaxed)),
+            f32::from_bits(HIT_PILL[3].load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Returns the current OS cursor position `(x, y)` in screen physical pixels.
+    #[inline]
+    pub fn cursor_screen_pos() -> (i32, i32) {
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_ok() {
+                return (pt.x, pt.y);
+            }
+        }
+        (0, 0)
+    }
+
+    /// Fail-safe watchdog asserting `WS_EX_TRANSPARENT` ON whenever `force_strip` is active
+    /// or `is_collapsed_or_dismissing` is true and `GetCursorPos` is outside `HIT_PILL`.
+    /// Returns `true` if passthrough state flipped to ON.
+    pub fn ensure_collapsed_passthrough_watchdog(
+        &mut self,
+        is_collapsed_or_dismissing: bool,
+        force_strip: bool,
+    ) -> bool {
+        let cursor = Self::cursor_screen_pos();
+        self.evaluate_collapsed_passthrough_watchdog(is_collapsed_or_dismissing, force_strip, cursor)
+    }
+
+    /// Evaluates the collapsed passthrough watchdog against an explicit screen-pixel cursor coordinate.
+    pub fn evaluate_collapsed_passthrough_watchdog(
+        &mut self,
+        is_collapsed_or_dismissing: bool,
+        force_strip: bool,
+        cursor_px: (i32, i32),
+    ) -> bool {
+        if force_strip
+            || (is_collapsed_or_dismissing && !hit_pill_contains_screen_px(cursor_px.0, cursor_px.1))
+        {
+            HIT_INSIDE_RAW.store(false, Ordering::Relaxed);
+            self.shared.hover_hysteresis.reset(false);
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_HOVER_HYSTERESIS);
+            }
+            return self.set_passthrough(true);
+        }
+        false
+    }
+
     /// Repositions and resizes the static canvas HWND solely in response to `WM_DPICHANGED` / `WM_DISPLAYCHANGE`.
     pub fn reposition(&mut self, monitor_index: usize) {
         let monitors = enumerate_monitors();
@@ -704,6 +865,7 @@ impl OverlayWindow {
                 SWP_NOACTIVATE,
             );
         }
+        self.sync_monitor_from_hwnd();
     }
 
     /// Updates the lock-free atomic `HIT_PILL` bounds (used by `WM_NCHITTEST` and `WH_MOUSE_LL`)
@@ -1392,10 +1554,157 @@ mod tests {
 
     #[test]
     fn force_pass_through_toggles_hit_test_without_panicking() {
+        let _guard = test_lock();
         FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
         assert!(!FORCE_PASS_THROUGH.load(Ordering::Relaxed));
         FORCE_PASS_THROUGH.store(true, Ordering::SeqCst);
         assert!(FORCE_PASS_THROUGH.load(Ordering::Relaxed));
         FORCE_PASS_THROUGH.store(false, Ordering::SeqCst);
+    }
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn top_strip_prefilter_scales_with_monitor_origin_and_dpi() {
+        let mon_100 = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            dpi: 96,
+        };
+        assert_eq!(compute_top_strip_limit_px(mon_100, IslandLayout::HOST_H), 404);
+
+        let mon_150_above = MonitorRect {
+            left: 0,
+            top: -1440,
+            right: 2560,
+            bottom: 0,
+            dpi: 144,
+        };
+        assert_eq!(
+            compute_top_strip_limit_px(mon_150_above, IslandLayout::HOST_H),
+            -1440 + 606
+        );
+    }
+
+    #[test]
+    fn default_ws_ex_transparent_and_set_passthrough_toggle_exstyle_without_moving_hwnd() {
+        let _guard = test_lock();
+        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+            .expect("create overlay window");
+
+        assert!(win.is_passthrough());
+        let ex_initial = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+        assert_ne!(ex_initial & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(ex_initial & WS_EX_LAYERED.0, 0);
+        assert_ne!(ex_initial & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+        assert_ne!(ex_initial & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(ex_initial & WS_EX_TOPMOST.0, 0);
+        assert_ne!(ex_initial & WS_EX_TOOLWINDOW.0, 0);
+
+        let mut rect_before = RECT::default();
+        assert!(unsafe { GetWindowRect(win.hwnd(), &mut rect_before) }.is_ok());
+
+        // Redundant set_passthrough(true) is a no-op
+        assert!(!win.set_passthrough(true));
+
+        // Disabling passthrough clears ONLY WS_EX_TRANSPARENT without moving/resizing
+        assert!(win.set_passthrough(false));
+        assert!(!win.is_passthrough());
+        let ex_interactive = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+        assert_eq!(ex_interactive & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(
+            ex_interactive | WS_EX_TRANSPARENT.0,
+            ex_initial
+        );
+
+        let mut rect_after = RECT::default();
+        assert!(unsafe { GetWindowRect(win.hwnd(), &mut rect_after) }.is_ok());
+        assert_eq!(rect_before, rect_after);
+
+        // Re-enabling passthrough restores WS_EX_TRANSPARENT
+        assert!(win.set_passthrough(true));
+        assert!(win.is_passthrough());
+        let ex_restored = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+        assert_ne!(ex_restored & WS_EX_TRANSPARENT.0, 0);
+    }
+
+    #[test]
+    fn sync_monitor_from_hwnd_matches_monitor_and_dpi_parity() {
+        let _guard = test_lock();
+        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+            .expect("create overlay window");
+        win.sync_monitor_from_hwnd();
+
+        let expected = monitor_rect_from_hwnd(win.hwnd()).expect("monitor_rect_from_hwnd");
+        assert_eq!(win.monitor.left, expected.left);
+        assert_eq!(win.monitor.top, expected.top);
+        assert_eq!(win.monitor.right, expected.right);
+        assert_eq!(win.monitor.bottom, expected.bottom);
+        assert_eq!(win.monitor.dpi, expected.dpi);
+        assert!((win.dpi() - expected.dpi as f32).abs() < 0.01);
+
+        let pill = RectF::new((IslandLayout::HOST_W - 216.0) * 0.5, 10.0, 216.0, 34.0);
+        win.set_hit_pill_dip(pill, 17.0, false, 0.0);
+        let (l, t, r, b) = win.current_hit_pill_px();
+        let packed = compute_hit_pill_screen_px(
+            expected,
+            IslandLayout::HOST_W,
+            pill,
+            17.0,
+            false,
+            0.0,
+        );
+        assert_eq!(l, f32::from_bits(packed[0]));
+        assert_eq!(t, f32::from_bits(packed[1]));
+        assert_eq!(r, f32::from_bits(packed[2]));
+        assert_eq!(b, f32::from_bits(packed[3]));
+
+        let top_limit = HIT_TOP_STRIP_LIMIT_PX.load(Ordering::Relaxed);
+        assert_eq!(
+            top_limit,
+            compute_top_strip_limit_px(expected, IslandLayout::HOST_H)
+        );
+    }
+
+    #[test]
+    fn collapsed_passthrough_watchdog_enforces_click_through_outside_pill_and_force_strip() {
+        let _guard = test_lock();
+        let mut win = OverlayWindow::create(0, IslandLayout::HOST_W, IslandLayout::HOST_H)
+            .expect("create overlay window");
+        let pill = RectF::new((IslandLayout::HOST_W - 216.0) * 0.5, 10.0, 216.0, 34.0);
+        win.set_hit_pill_dip(pill, 17.0, false, 0.0);
+        let (l, t, r, b) = win.current_hit_pill_px();
+        let cx = ((l + r) * 0.5).round() as i32;
+        let cy = ((t + b) * 0.5).round() as i32;
+        let outside_5px_below = (cx, b.round() as i32 + 5);
+
+        // When expanded/peeking (!collapsed && !force_strip), watchdog does not override
+        assert!(win.set_passthrough(false));
+        assert!(!win.evaluate_collapsed_passthrough_watchdog(false, false, outside_5px_below));
+        assert!(!win.is_passthrough());
+
+        // When collapsed and cursor is INSIDE pill, watchdog does not override
+        assert!(!win.evaluate_collapsed_passthrough_watchdog(true, false, (cx, cy)));
+        assert!(!win.is_passthrough());
+
+        // When collapsed and cursor is 5px below pill, watchdog forces WS_EX_TRANSPARENT ON
+        assert!(win.evaluate_collapsed_passthrough_watchdog(true, false, outside_5px_below));
+        assert!(win.is_passthrough());
+        let ex = unsafe { GetWindowLongPtrW(win.hwnd(), GWL_EXSTYLE) as u32 };
+        assert_ne!(ex & WS_EX_TRANSPARENT.0, 0);
+
+        // force_strip enforces passthrough ON even if cursor is inside pill
+        assert!(win.set_passthrough(false));
+        assert!(win.evaluate_collapsed_passthrough_watchdog(false, true, (cx, cy)));
+        assert!(win.is_passthrough());
+
+        // Smoke-check live GetCursorPos wrapper without panicking
+        let _pos = OverlayWindow::cursor_screen_pos();
+        let _ = win.ensure_collapsed_passthrough_watchdog(false, true);
     }
 }

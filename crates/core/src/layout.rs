@@ -154,12 +154,16 @@ impl IslandLayout {
         let gap = 4.0;
         let tab_w = (inner_w - gap * 5.0) / 6.0;
 
-        if expand_t > 0.35 {
+        if expand_t > 0.35 && h >= 40.0 && w >= pad_x * 2.0 + 60.0 {
             for (i, tab) in TabId::ALL.iter().enumerate() {
                 let tx = x + pad_x + (i as f32) * (tab_w + gap);
                 let rect = RectF::new(tx, tab_bar_y, tab_w, tab_bar_h);
-                tab_rects[i] = rect;
-                scratch.push_hit(rect, HitAction::SelectTab(*tab));
+                if island_rect.contains(rect.x, rect.y)
+                    && island_rect.contains(rect.x + rect.w, rect.y + rect.h)
+                {
+                    tab_rects[i] = rect;
+                    scratch.push_hit(rect, HitAction::SelectTab(*tab));
+                }
             }
         }
 
@@ -597,5 +601,70 @@ mod tests {
             Some((br_rect, HitAction::BrightnessSlider))
         );
         assert_eq!(scratch.hit_test_with_rect(210.0, 72.0), None);
+    }
+
+    #[test]
+    fn settled_collapsed_pill_excludes_five_px_below_and_clears_expanded_hits() {
+        let mut scratch = LayoutScratch::new();
+        let mut cmds = Vec::new();
+
+        for mode in [AppearanceMode::FloatingIsland, AppearanceMode::Notch] {
+            let cfg = AppConfig {
+                mode,
+                ..AppConfig::default()
+            };
+            let mut sm = StateMachine::new(&cfg);
+
+            // Expand fully first so expanded hits and bounds are populated.
+            sm.handle(crate::state::UiEvent::ForceExpand(TabId::Widgets), &cfg, &mut cmds);
+            while sm.step(1.0 / 120.0, &cfg) {}
+            let exp_lay = IslandLayout::compute(&sm, cfg.mode, &mut scratch);
+            assert!(exp_lay.expand_t > 0.99);
+            assert!(!scratch.hits.is_empty());
+            for hit in &scratch.hits {
+                assert!(exp_lay.island_rect.contains(hit.rect.x, hit.rect.y));
+                assert!(exp_lay
+                    .island_rect
+                    .contains(hit.rect.x + hit.rect.w, hit.rect.y + hit.rect.h));
+            }
+
+            // Collapse via PointerLeft and step every frame down to exact collapsed settle.
+            sm.handle(crate::state::UiEvent::PointerLeft, &cfg, &mut cmds);
+            while sm.step(1.0 / 120.0, &cfg) {
+                let step_lay = IslandLayout::compute(&sm, cfg.mode, &mut scratch);
+                assert!(step_lay.island_rect.w >= 40.0);
+                assert!(step_lay.island_rect.h >= 6.0);
+            }
+
+            let col_lay = IslandLayout::compute(&sm, cfg.mode, &mut scratch);
+            let expected_y = if mode == AppearanceMode::Notch { 0.0 } else { 10.0 };
+            assert!((col_lay.island_rect.w - StateMachine::COLLAPSED_W).abs() < 1e-4);
+            assert!((col_lay.island_rect.h - StateMachine::COLLAPSED_H).abs() < 1e-4);
+            assert!((col_lay.island_rect.y - expected_y).abs() < 1e-4);
+            assert!(col_lay.expand_t.abs() < 1e-4);
+            assert!(scratch.hits.is_empty());
+
+            // 5px below the collapsed pill must be strictly outside both pill_contains and hit_test.
+            let below_y = col_lay.island_rect.y + col_lay.island_rect.h + 5.0;
+            let cx = col_lay.island_rect.x + col_lay.island_rect.w * 0.5;
+            for px in [
+                col_lay.island_rect.x + 12.0,
+                cx,
+                col_lay.island_rect.x + col_lay.island_rect.w - 12.0,
+            ] {
+                assert!(!col_lay.pill_contains(px, below_y));
+                assert_eq!(scratch.hit_test(px, below_y), None);
+            }
+
+            // Canvas corners / ambient outer region must never be hit-test caught.
+            for (ax, ay) in [
+                (5.0, 5.0),
+                (IslandLayout::HOST_W - 5.0, 5.0),
+                (cx, IslandLayout::HOST_H - 5.0),
+            ] {
+                assert!(!col_lay.pill_contains(ax, ay));
+                assert_eq!(scratch.hit_test(ax, ay), None);
+            }
+        }
     }
 }

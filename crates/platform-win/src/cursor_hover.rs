@@ -1,5 +1,6 @@
-//! Cursor management (`WM_SETCURSOR` -> cached `IDC_ARROW`) and 14ms hover hysteresis
-//! so border jitter never triggers spurious `PointerEntered` / `PointerLeft` transitions.
+//! Cursor management (`WM_SETCURSOR` -> cached `IDC_ARROW`) and asymmetric hover hysteresis
+//! (14ms enter / 16ms exit) so border jitter never triggers spurious `PointerEntered` /
+//! `PointerLeft` transitions.
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -9,8 +10,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, SetCursor, HCURSOR, HTCLIENT, IDC_ARROW,
 };
 
-/// Default enter/exit hover debounce window in milliseconds (within 12-16ms target).
-pub const DEFAULT_HOVER_HYSTERESIS_MS: u64 = 14;
+/// Default enter hover debounce window in milliseconds.
+pub const DEFAULT_ENTER_HYSTERESIS_MS: u64 = 14;
+/// Default exit hover debounce window in milliseconds.
+pub const DEFAULT_EXIT_HYSTERESIS_MS: u64 = 16;
+/// Default enter/exit hover debounce alias (14ms enter).
+pub const DEFAULT_HOVER_HYSTERESIS_MS: u64 = DEFAULT_ENTER_HYSTERESIS_MS;
 
 static ARROW_CURSOR: OnceLock<isize> = OnceLock::new();
 static MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -58,34 +63,60 @@ pub fn handle_setcursor(lparam: LPARAM) -> Option<LRESULT> {
 /// Pure enter/exit hover hysteresis state machine.
 ///
 /// Prevents border flicker by requiring a raw `inside` state change to persist
-/// for `debounce_ms` (default 14ms) before committing a `PointerEntered` or
-/// `PointerLeft` transition. Supports both continuous motion (`update`) and
-/// stationary cursor completion via a timer (`poll` / `remaining_ms`).
+/// for `enter_debounce_ms` (default 14ms) before committing `PointerEntered`, and
+/// `exit_debounce_ms` (default 16ms) before committing `PointerLeft`.
+/// Supports both continuous motion (`update`) and stationary cursor completion
+/// via a timer (`poll` / `remaining_ms`).
 #[derive(Debug, Clone)]
 pub struct HoverHysteresis {
-    debounce_ms: u64,
+    enter_debounce_ms: u64,
+    exit_debounce_ms: u64,
     committed: bool,
     pending: Option<(bool, u64)>,
 }
 
 impl Default for HoverHysteresis {
     fn default() -> Self {
-        Self::new(DEFAULT_HOVER_HYSTERESIS_MS)
+        Self::with_asymmetric(DEFAULT_ENTER_HYSTERESIS_MS, DEFAULT_EXIT_HYSTERESIS_MS)
     }
 }
 
 impl HoverHysteresis {
     pub const fn new(debounce_ms: u64) -> Self {
+        Self::with_asymmetric(debounce_ms, debounce_ms)
+    }
+
+    pub const fn with_asymmetric(enter_debounce_ms: u64, exit_debounce_ms: u64) -> Self {
         Self {
-            debounce_ms,
+            enter_debounce_ms,
+            exit_debounce_ms,
             committed: false,
             pending: None,
         }
     }
 
     #[inline]
+    pub const fn enter_debounce_ms(&self) -> u64 {
+        self.enter_debounce_ms
+    }
+
+    #[inline]
+    pub const fn exit_debounce_ms(&self) -> u64 {
+        self.exit_debounce_ms
+    }
+
+    #[inline]
     pub const fn debounce_ms(&self) -> u64 {
-        self.debounce_ms
+        self.enter_debounce_ms
+    }
+
+    #[inline]
+    const fn threshold_for(&self, target: bool) -> u64 {
+        if target {
+            self.enter_debounce_ms
+        } else {
+            self.exit_debounce_ms
+        }
     }
 
     #[inline]
@@ -101,8 +132,10 @@ impl HoverHysteresis {
     /// Returns milliseconds remaining before a pending transition can commit, or
     /// `None` if no transition is pending.
     pub fn remaining_ms(&self, now_ms: u64) -> Option<u64> {
-        self.pending
-            .map(|(_, since_ms)| self.debounce_ms.saturating_sub(now_ms.saturating_sub(since_ms)))
+        self.pending.map(|(target, since_ms)| {
+            self.threshold_for(target)
+                .saturating_sub(now_ms.saturating_sub(since_ms))
+        })
     }
 
     /// Feeds a new raw pointer-inside sample at `now_ms`.
@@ -115,7 +148,7 @@ impl HoverHysteresis {
         }
         match self.pending {
             Some((target, since_ms)) if target == raw_inside => {
-                if now_ms.saturating_sub(since_ms) >= self.debounce_ms {
+                if now_ms.saturating_sub(since_ms) >= self.threshold_for(target) {
                     self.committed = raw_inside;
                     self.pending = None;
                     Some(raw_inside)
@@ -130,11 +163,11 @@ impl HoverHysteresis {
         }
     }
 
-    /// Checks whether a pending transition has now elapsed `debounce_ms` at `now_ms`.
+    /// Checks whether a pending transition has now elapsed its enter/exit debounce at `now_ms`.
     /// Used when a one-shot timer fires after the pointer stops moving inside/outside.
     pub fn poll(&mut self, now_ms: u64) -> Option<bool> {
         let (target, since_ms) = self.pending?;
-        if now_ms.saturating_sub(since_ms) >= self.debounce_ms {
+        if now_ms.saturating_sub(since_ms) >= self.threshold_for(target) {
             self.committed = target;
             self.pending = None;
             Some(target)
@@ -155,9 +188,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_debounce_is_14ms() {
+    fn default_debounce_is_14ms_enter_and_16ms_exit() {
         let h = HoverHysteresis::default();
         assert_eq!(h.debounce_ms(), 14);
+        assert_eq!(h.enter_debounce_ms(), 14);
+        assert_eq!(h.exit_debounce_ms(), 16);
         assert!(!h.is_inside());
         assert!(!h.has_pending());
     }
@@ -226,5 +261,53 @@ mod tests {
         // Non-client (e.g. HTTRANSPARENT = -1 -> loword 0xFFFF) passes through
         let res_other = handle_setcursor(LPARAM(0xFFFF));
         assert_eq!(res_other, None);
+    }
+
+    #[test]
+    fn exit_hysteresis_16ms_holds_before_commit_and_commits_at_16ms() {
+        let mut h = HoverHysteresis::default();
+
+        // Enter commits at 14ms
+        assert_eq!(h.update(true, 100), None);
+        assert_eq!(h.poll(113), None);
+        assert_eq!(h.poll(114), Some(true));
+        assert!(h.is_inside());
+
+        // Exit requires full 16ms
+        assert_eq!(h.update(false, 200), None);
+        assert_eq!(h.remaining_ms(214), Some(2));
+        assert_eq!(h.poll(214), None);
+        assert_eq!(h.remaining_ms(215), Some(1));
+        assert_eq!(h.poll(215), None);
+        assert!(h.is_inside());
+
+        assert_eq!(h.poll(216), Some(false));
+        assert!(!h.is_inside());
+        assert!(!h.has_pending());
+    }
+
+    #[test]
+    fn fast_swipe_outside_pill_bounds_commits_exit_after_16ms() {
+        let mut h = HoverHysteresis::default();
+
+        // Cursor enters pill and settles inside
+        assert_eq!(h.update(true, 500), None);
+        assert_eq!(h.poll(514), Some(true));
+        assert!(h.is_inside());
+
+        // Fast swipe straight out of pill bounds (no further motion samples inside)
+        assert_eq!(h.update(false, 520), None);
+        assert!(h.has_pending());
+        assert_eq!(h.remaining_ms(520), Some(16));
+
+        // Still outside after 16ms -> commits exit cleanly
+        assert_eq!(h.poll(536), Some(false));
+        assert!(!h.is_inside());
+        assert!(!h.has_pending());
+
+        // Subsequent re-entry still requires full 14ms
+        assert_eq!(h.update(true, 600), None);
+        assert_eq!(h.poll(613), None);
+        assert_eq!(h.poll(614), Some(true));
     }
 }
