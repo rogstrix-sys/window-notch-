@@ -1,0 +1,15 @@
+target/
+**/*.rs.bk
+*.pdb
+*.log
+*.tmp
+*.bak
+*.png
+*.jpg
+.env
+.env.*
+*.key
+*.pem
+config.toml
+Thumbs.db
+.DS_Store

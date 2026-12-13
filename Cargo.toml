@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/platform-win",
+    "crates/render",
+    "crates/features/media",
+    "crates/features/clipboard",
+    "crates/features/fileshelf",
+    "crates/features/controls",
+    "crates/features/timers",
+    "crates/features/widgets",
+    "crates/features/gamestrip",
+    "app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+
+[workspace.dependencies]
+islandrs-core = { path = "crates/core" }
+islandrs-platform-win = { path = "crates/platform-win" }
+islandrs-render = { path = "crates/render" }
+islandrs-media = { path = "crates/features/media" }
+islandrs-clipboard = { path = "crates/features/clipboard" }
+islandrs-fileshelf = { path = "crates/features/fileshelf" }
+islandrs-controls = { path = "crates/features/controls" }
+islandrs-timers = { path = "crates/features/timers" }
+islandrs-widgets = { path = "crates/features/widgets" }
+islandrs-gamestrip = { path = "crates/features/gamestrip" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+tiny_http = "0.12"
+qrcode = { version = "0.14", default-features = false }
+windows = "0.58"
+criterion = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
